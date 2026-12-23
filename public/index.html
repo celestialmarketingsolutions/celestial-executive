@@ -329,7 +329,7 @@ function render() {
     const sites = [
       ['💎 Crystals', 'Celestial Veil of Wisdom', 'https://celestialveilofwisdom.net', 'Crystal shop — Celestial Veil of Wisdom division'],
       ['📣 Marketing', 'Celestial Marketing Solutions', 'https://celestialmarketingsolutions.net', 'Digital marketing services — CMS division'],
-      ['🛍️ Physical Products', 'Atom & Ink Science World', 'https://atomandinkscienceworld.com', 'Science Collection comic editions — physical products'],
+      ['🤝 Client Websites', 'Atom & Ink Science World', 'https://atomandinkscienceworld.com', 'Client website — Jihaad Webb, Science Collection comic editions'],
       ['💾 Digital Products', 'DigitalCelestia', 'https://digitalcelestia.net', 'Digital downloads — DigitalCelestia division'],
       ['👑 Executive', 'Celestial Executive', 'https://celestial-executive.onrender.com', 'This executive app — Jimmy, Tim, Teddy and their Muses'],
     ];
@@ -337,7 +337,7 @@ function render() {
     v.innerHTML = divisions.map(d => `<div class="card"><strong>${d}</strong>` +
       sites.filter(s => s[0] === d).map(s => `<p style="margin:10px 0 2px"><strong>${esc(s[1])}</strong></p><p style="margin:0"><a href="${s[2]}" target="_blank" rel="noopener" style="color:var(--accent)">${s[2].replace('https://','')}</a></p><div class="muted">${esc(s[3])}</div>`).join('') +
       '</div>').join('') +
-      '<div class="card muted">SafePace No Slip (safepacenoslip.com) is not live yet — it will be added here when it launches.</div>';
+      '<div class="card"><strong>🛍️ Physical Products</strong><div class="muted" style="margin-top:6px">No physical products website yet.</div></div><div class="card muted">SafePace No Slip (safepacenoslip.com) is not live yet — it will be added here when it launches.</div>';
   }
 
   if (tab === 'training') {
