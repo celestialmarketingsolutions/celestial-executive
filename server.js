@@ -246,7 +246,7 @@ async function handleApi(req, res, url) {
 
   if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
   if (resource === 'state' && req.method === 'GET') {
-    const { push_subs, settings, files, ...pub } = state; const typing = Object.entries(typingMap).filter(([k,t]) => Date.now() - t < 4000 && k !== seat).map(([k]) => k); return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, typing, ...pub });
+    const { push_subs, settings, files, ...pub } = state; const typing = Object.entries(typingMap).filter(([k,t]) => Date.now() - t < 4000 && k !== seat).map(([k]) => k); return send(res, 200, { seat, role: ROLES[seat] || 'member', seats: SEATS, modules: TRAINING_MODULES, typing, ...pub });
   }
 
   if (resource === 'push' && id === 'key' && req.method === 'GET') {
