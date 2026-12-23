@@ -47,6 +47,7 @@
     <h1>Celestial <span>Executive</span></h1>
     <div><span class="muted" id="who"></span> <button class="small" id="sound-btn">🔔 Sound on</button> <button class="small" id="notify-btn">📱 Phone notifications</button> <button class="small" id="logout">Sign out</button></div>
   </header>
+  <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><input id="global-search" placeholder="🔎 Search everything — messages, tasks, notes, clients, decisions…" style="margin:0"></div>
   <nav id="tabs"></nav>
   <main id="view"></main>
 </div>
@@ -141,6 +142,20 @@ const paintSound = () => soundBtn.textContent = soundOn ? '🔔 Sound on' : '�
 paintSound();
 soundBtn.onclick = () => { soundOn = !soundOn; localStorage.setItem('ce-sound', soundOn ? 'on' : 'off'); paintSound(); if (soundOn) ding(true); };
 $('#notify-btn').onclick = enablePush;
+$('#global-search').oninput = e => {
+  const q = e.target.value.trim().toLowerCase();
+  if (!q || !S) { if (!q) render(); return; }
+  const hit = (label, text, sub) => text && text.toLowerCase().includes(q) ? `<div class="card"><span class="tag">${label}</span><p>${esc(text)}</p><div class="muted">${esc(sub || '')}</div></div>` : '';
+  const results = [
+    ...S.messages.map(m => hit('Message', m.body, seatName(m.seat) + ' · ' + fmt(m.created_at))),
+    ...S.tasks.map(t => hit('Task', t.title + (t.detail ? ' — ' + t.detail : ''), 'Assigned to ' + seatName(t.assignee) + ' · ' + t.status)),
+    ...S.notes.map(n => hit('Note', n.title + (n.body ? ' — ' + n.body : ''), seatName(n.created_by))),
+    ...S.clients.map(c => hit('Client', c.name + (c.company ? ' — ' + c.company : '') + (c.detail ? ' · ' + c.detail : ''), c.status)),
+    ...S.decisions.map(d => hit('Decision', d.title + (d.detail ? ' — ' + d.detail : ''), d.status)),
+    ...S.meetings.map(m => hit('Meeting', m.title + (m.detail ? ' — ' + m.detail : ''), fmt(m.starts_at))),
+  ].filter(Boolean);
+  $('#view').innerHTML = `<div class="card"><strong>Search results for “${esc(e.target.value.trim())}”</strong><div class="muted">${results.length} result(s) across messages, tasks, notes, clients, decisions and meetings. Clear the search to go back.</div></div>` + (results.join('') || '<div class="card">No matches.</div>');
+};
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 function seatOptions(selected) {
@@ -166,10 +181,13 @@ function render() {
 
   if (tab === 'chat') {
     const byId = Object.fromEntries(S.messages.map(m => [m.id, m]));
-    v.innerHTML = S.messages.map(m => `<div class="card">
+    const cq = (window._chatQ || '').toLowerCase();
+    const shownMsgs = cq ? S.messages.filter(m => m.body.toLowerCase().includes(cq) || seatName(m.seat).toLowerCase().includes(cq) || (m.attachment && m.attachment.name.toLowerCase().includes(cq))) : S.messages;
+    v.innerHTML = `<div class="card"><input id="chat-search" placeholder="🔎 Search messages…" value="${esc(window._chatQ || '')}" style="margin:0">${cq ? `<div class="muted" style="margin-top:6px">${shownMsgs.length} message(s) match “${esc(window._chatQ)}”</div>` : ''}</div>` + shownMsgs.map(m => `<div class="card">
         <strong>${esc(seatName(m.seat))}</strong> <span class="muted">${fmt(m.created_at)}</span>
         ${m.reply_to && byId[m.reply_to] ? `<div class="quote">${esc(seatName(byId[m.reply_to].seat))}: ${esc(byId[m.reply_to].body)}</div>` : ''}
         <p>${esc(m.body)}</p>
+        ${m.attachment ? (m.attachment.type.startsWith('image/') ? `<img src="/api/files/${m.attachment.id}" alt="${esc(m.attachment.name)}" style="max-width:100%;border-radius:10px">` : m.attachment.type.startsWith('video/') ? `<video src="/api/files/${m.attachment.id}" controls style="max-width:100%;border-radius:10px"></video>` : `<a href="/api/files/${m.attachment.id}" target="_blank" style="color:var(--accent)">📎 ${esc(m.attachment.name)}</a>`) : ''}
         ${m.ai_status === 'waiting' ? `<span class="tag pending">⏳ Waiting on ${(m.ai_ping||[]).map(seatName).join(', ')}</span>` : ''}
         ${m.ai_status === 'answered' ? `<span class="tag approved">✓ AI answered</span>` : ''}
         <button class="small" data-reply="${m.id}">Reply</button>
@@ -183,15 +201,30 @@ function render() {
           <button class="small" data-ping="@Ascsyndicate ">@Ascsyndicate Celestial</button>
         </div>
         <textarea id="chat-body" rows="3" placeholder="Message as ${esc(seatName(S.seat))}… (tag @Nautilus, @Celestial or @Ascsyndicate to ping an AI)"></textarea>
+        <input type="file" id="chat-file" accept="image/*,video/*,.pdf,.doc,.docx,.txt" style="margin:6px 0">
+        <div class="muted" id="chat-file-name"></div>
         <button class="primary" id="chat-send">Post</button></div>`;
     v.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { replyTo = b.dataset.reply; render(); });
     v.querySelectorAll('[data-delmsg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/messages/' + b.dataset.delmsg); load(); });
     const cancel = $('#cancel-reply'); if (cancel) cancel.onclick = () => { replyTo = null; render(); };
     v.querySelectorAll('[data-ping]').forEach(b => b.onclick = () => { const t = $('#chat-body'); t.value = b.dataset.ping + t.value; t.focus(); });
+    const cs = $('#chat-search');
+    cs.oninput = () => { window._chatQ = cs.value; const pos = cs.selectionStart; render(); const n = $('#chat-search'); n.focus(); n.setSelectionRange(pos, pos); };
+    $('#chat-file').onchange = () => { const f = $('#chat-file').files[0]; $('#chat-file-name').textContent = f ? '📎 ' + f.name + ' (' + (f.size/1048576).toFixed(1) + ' MB)' : ''; };
     $('#chat-send').onclick = async () => {
       const btn = $('#chat-send'); if (btn.disabled) return; btn.disabled = true;
-      try { await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo }); ding(false); replyTo = null; await load(); }
-      catch(e){ alert(e.message); btn.disabled = false; }
+      try {
+        let attachment = null;
+        const f = $('#chat-file').files[0];
+        if (f) {
+          if (f.size > 25 * 1048576) throw new Error('File too large (25 MB max).');
+          btn.textContent = 'Uploading…';
+          const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result.split(',')[1]); r.onerror = rej; r.readAsDataURL(f); });
+          attachment = await api('POST', '/api/files', { name: f.name, type: f.type, data });
+        }
+        await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo, attachment });
+        ding(false); replyTo = null; await load();
+      } catch(e){ alert(e.message); btn.disabled = false; btn.textContent = 'Post'; }
     };
   }
 

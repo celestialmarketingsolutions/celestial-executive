@@ -48,7 +48,7 @@ const TOKENS = parseJsonEnv('SEAT_TOKENS_JSON');
 const TOKEN_TO_SEAT = {};
 for (const [seat, tok] of Object.entries(TOKENS)) if (SEAT_IDS.has(seat) && tok) TOKEN_TO_SEAT[tok] = seat;
 
-const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training', 'push_subs', 'settings'];
+const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training', 'push_subs', 'settings', 'files'];
 let state = null;
 let pgPool = null;
 
@@ -69,7 +69,7 @@ function seedState() {
       approver: 'all', status: 'approved', created_by: 'nautilus',
       decided_by: 'tim', created_at: now, decided_at: now,
     }],
-    training: [], push_subs: [], settings: [],
+    training: [], push_subs: [], settings: [], files: [],
   };
 }
 
@@ -174,7 +174,7 @@ function send(res, code, body, headers = {}) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let buf = '';
-    req.on('data', ch => { buf += ch; if (buf.length > 1e6) req.destroy(); });
+    req.on('data', ch => { buf += ch; if (buf.length > 40e6) req.destroy(); });
     req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}); } catch { reject(new Error('bad json')); } });
     req.on('error', reject);
   });
@@ -243,7 +243,7 @@ async function handleApi(req, res, url) {
 
   if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
   if (resource === 'state' && req.method === 'GET') {
-    const { push_subs, settings, ...pub } = state; return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...pub });
+    const { push_subs, settings, files, ...pub } = state; return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...pub });
   }
 
   if (resource === 'push' && id === 'key' && req.method === 'GET') {
@@ -251,6 +251,23 @@ async function handleApi(req, res, url) {
     return send(res, 200, { publicKey: keys ? keys.publicKey : null });
   }
   const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
+  if (resource === 'files' && req.method === 'POST') {
+    const name = clean(body.name, 200) || 'file';
+    const type = clean(body.type, 100) || 'application/octet-stream';
+    const data = String(body.data || '');
+    if (!data) return send(res, 400, { error: 'No file data.' });
+    if (data.length > 35e6) return send(res, 413, { error: 'File too large (25 MB max).' });
+    const f = { id: crypto.randomUUID(), name, type, data, size: Math.round(data.length * 3 / 4), uploaded_by: seat, created_at: nowIso() };
+    state.files.push(f); await persist();
+    return send(res, 201, { id: f.id, name: f.name, type: f.type, size: f.size, url: '/api/files/' + f.id });
+  }
+  if (resource === 'files' && req.method === 'GET' && id) {
+    const f = state.files.find(x => x.id === id);
+    if (!f) return send(res, 404, { error: 'Not found.' });
+    const buf = Buffer.from(f.data, 'base64');
+    res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': buf.length, 'Content-Disposition': `inline; filename="${f.name.replace(/"/g, '')}"`, 'Cache-Control': 'private, max-age=86400' });
+    return res.end(buf);
+  }
   if (resource === 'push' && id === 'subscribe' && req.method === 'POST') {
     const sub = body.subscription;
     if (!sub || !sub.endpoint) return send(res, 400, { error: 'No subscription.' });
@@ -264,7 +281,7 @@ async function handleApi(req, res, url) {
   if (resource === 'messages') {
     if (req.method === 'POST') {
       const text = clean(body.body);
-      if (!text) return send(res, 400, { error: 'Message is empty.' });
+      if (!text && !body.attachment) return send(res, 400, { error: 'Message is empty.' });
       const replyTo = body.reply_to && state.messages.some(m => m.id === body.reply_to) ? body.reply_to : null;
       const AI_SEATS = ['celestial', 'nautilus', 'ascsyndicate'];
       const mentionNames = { celestial: 'celestial', nautilus: 'nautilus', ascsyndicate: 'ascsyndicate', ascsyndicatecelestial: 'ascsyndicate', jimmy: 'jimmy', tim: 'tim', teddy: 'teddy' };
@@ -272,7 +289,8 @@ async function handleApi(req, res, url) {
       for (const m of text.matchAll(/@([A-Za-z]+)/g)) { const id2 = mentionNames[m[1].toLowerCase()]; if (id2) mentions.add(id2); }
       mentions.delete(seat);
       const aiPing = [...mentions].filter(m => AI_SEATS.includes(m));
-      const msg = { id: crypto.randomUUID(), seat, body: text, reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
+      const att = body.attachment && state.files.some(f => f.id === body.attachment.id) ? { id: body.attachment.id, name: clean(body.attachment.name, 200), type: clean(body.attachment.type, 100) } : null;
+      const msg = { id: crypto.randomUUID(), seat, body: text, attachment: att, reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
       if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') orig.ai_status = 'answered'; }
       state.messages.push(msg); await persist(); sendPush(msg).catch(() => {});
       return send(res, 201, msg);
