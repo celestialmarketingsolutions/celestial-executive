@@ -1,0 +1,402 @@
+// Celestial Executive — live web app (Render + Neon)
+// Executive-only, six seats. No payments. No private-chat import.
+//
+// Auth:
+//   - Browser: per-seat passcode (SEAT_PASSCODES_JSON) -> signed session cookie (SESSION_SECRET)
+//   - API:     per-seat bearer token (SEAT_TOKENS_JSON), so each Muse posts as itself
+// Storage:
+//   - DATABASE_URL set  -> Neon Postgres (tables created idempotently, seeded only if empty)
+//   - DATABASE_URL unset -> local JSON file (DATA_FILE, default ./data.json) for dev/testing
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const SESSION_SECRET = process.env.SESSION_SECRET || '';
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+
+const SEATS = [
+  { id: 'jimmy',        name: 'Jimmy Webb',           role: 'Founder, Celestial Enterprises', executive: true },
+  { id: 'tim',          name: 'Tim Gilroy',           role: 'Co-CEO, CMS',                    executive: true },
+  { id: 'teddy',        name: 'Teddy Gilroy',         role: 'Co-CEO, Celestial Ascsyndicate', executive: true },
+  { id: 'celestial',    name: 'Celestial',            role: "Jimmy's Muse",                   executive: false },
+  { id: 'nautilus',     name: 'Nautilus',             role: "Tim's Muse",                     executive: false },
+  { id: 'ascsyndicate', name: 'Ascsyndicate Celestial', role: "Teddy's Muse",                executive: false },
+];
+const SEAT_IDS = new Set(SEATS.map(s => s.id));
+const EXEC_IDS = SEATS.filter(s => s.executive).map(s => s.id);
+
+const TRAINING_MODULES = [
+  { id: 'm1', title: 'Celestial Enterprises Overview', summary: 'The branches, who leads each, and how they fit together.' },
+  { id: 'm2', title: 'CMS Operations', summary: 'Services, clients, case files, and the Agents Hub as source of truth.' },
+  { id: 'm3', title: 'Approvals & Decision Discipline', summary: 'What needs whose sign-off, and how decisions are recorded here.' },
+  { id: 'm4', title: 'Client Handling', summary: 'Case-file standards, follow-up cadence, and handoffs between executives.' },
+  { id: 'm5', title: 'Pricing & Proposals', summary: 'Custom-quote discipline and proposal review before anything goes out.' },
+  { id: 'm6', title: 'Working With Your Muse', summary: 'Delegation, privacy between personal chats, and the shared group chat.' },
+  { id: 'm7', title: 'Finance Basics', summary: 'Margins, costs, and keeping ventures and their numbers separate.' },
+  { id: 'm8', title: 'Continuity & Coverage', summary: 'Who runs what when an executive or a Muse is unavailable.' },
+];
+
+function parseJsonEnv(name) {
+  try { return JSON.parse(process.env[name] || '{}'); } catch { return {}; }
+}
+const PASSCODES = parseJsonEnv('SEAT_PASSCODES_JSON');
+const TOKENS = parseJsonEnv('SEAT_TOKENS_JSON');
+const TOKEN_TO_SEAT = {};
+for (const [seat, tok] of Object.entries(TOKENS)) if (SEAT_IDS.has(seat) && tok) TOKEN_TO_SEAT[tok] = seat;
+
+const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training'];
+let state = null;
+let pgPool = null;
+
+function seedState() {
+  const now = new Date().toISOString();
+  return {
+    messages: [],
+    tasks: [{
+      id: crypto.randomUUID(), title: 'Form the three-way group chat',
+      detail: 'Tim creates the shared group chat with Jimmy/Celestial and Teddy/Ascsyndicate Celestial, then confirms here.',
+      assignee: 'tim', status: 'open', created_by: 'nautilus', created_at: now,
+    }],
+    notes: [], meetings: [], clients: [],
+    decisions: [{
+      id: crypto.randomUUID(),
+      title: 'Use Celestial Executive as the shared approval & task board',
+      detail: 'One board for Jimmy, Tim and Teddy and their Muses — no separate duplicate board.',
+      approver: 'all', status: 'approved', created_by: 'nautilus',
+      decided_by: 'tim', created_at: now, decided_at: now,
+    }],
+    training: [], // {seat, module, done, updated_at}
+  };
+}
+
+// ---------- storage ----------
+async function initStorage() {
+  if (DATABASE_URL) {
+    const { Pool } = require('pg');
+    pgPool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
+    for (const c of COLLECTIONS) {
+      await pgPool.query(`CREATE TABLE IF NOT EXISTS ce_${c} (id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ DEFAULT now())`);
+    }
+    state = {};
+    let total = 0;
+    for (const c of COLLECTIONS) {
+      const r = await pgPool.query(`SELECT data FROM ce_${c} ORDER BY created_at ASC`);
+      state[c] = r.rows.map(row => row.data);
+      total += state[c].length;
+    }
+    if (total === 0) { state = seedState(); await persist(); }
+    console.log('Storage: Neon Postgres');
+  } else {
+    if (fs.existsSync(DATA_FILE)) {
+      state = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+      for (const c of COLLECTIONS) if (!Array.isArray(state[c])) state[c] = [];
+    } else {
+      state = seedState();
+      await persist();
+    }
+    console.log('Storage: local JSON file', DATA_FILE);
+  }
+}
+
+let persistChain = Promise.resolve();
+function persist() {
+  persistChain = persistChain.then(async () => {
+    if (pgPool) {
+      const client = await pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const c of COLLECTIONS) {
+          await client.query(`DELETE FROM ce_${c}`);
+          for (const item of state[c]) {
+            await client.query(`INSERT INTO ce_${c} (id, data) VALUES ($1, $2)`,
+              [item.id || `${item.seat}:${item.module}`, JSON.stringify(item)]);
+          }
+        }
+        await client.query('COMMIT');
+      } catch (e) { await client.query('ROLLBACK'); throw e; }
+      finally { client.release(); }
+    } else {
+      const tmp = DATA_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+      fs.renameSync(tmp, DATA_FILE);
+    }
+  });
+  return persistChain;
+}
+
+// ---------- auth ----------
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+function signSession(seat) {
+  const exp = Date.now() + 1000 * 60 * 60 * 24 * 30;
+  const payload = `${seat}.${exp}`;
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+function seatFromRequest(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    const seat = TOKEN_TO_SEAT[auth.slice(7).trim()];
+    if (seat) return seat;
+  }
+  const cookie = (req.headers.cookie || '').split(';').map(s => s.trim())
+    .find(s => s.startsWith('ce_session='));
+  if (cookie && SESSION_SECRET) {
+    const val = decodeURIComponent(cookie.slice('ce_session='.length));
+    const [seat, exp, sig] = val.split('.');
+    if (SEAT_IDS.has(seat) && Number(exp) > Date.now()) {
+      const expect = crypto.createHmac('sha256', SESSION_SECRET).update(`${seat}.${exp}`).digest('hex');
+      if (safeEqual(sig, expect)) return seat;
+    }
+  }
+  return null;
+}
+const loginAttempts = new Map(); // ip -> [timestamps]
+function loginRateLimited(ip) {
+  const now = Date.now();
+  const arr = (loginAttempts.get(ip) || []).filter(t => now - t < 10 * 60 * 1000);
+  loginAttempts.set(ip, arr);
+  return arr.length >= 10;
+}
+
+// ---------- helpers ----------
+function send(res, code, body, headers = {}) {
+  const data = typeof body === 'string' ? body : JSON.stringify(body);
+  res.writeHead(code, { 'Content-Type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json', ...headers });
+  res.end(data);
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    req.on('data', ch => { buf += ch; if (buf.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}); } catch { reject(new Error('bad json')); } });
+    req.on('error', reject);
+  });
+}
+const clean = (v, max = 4000) => String(v ?? '').trim().slice(0, max);
+const nowIso = () => new Date().toISOString();
+function canDecide(decision, seat) {
+  return decision.approver === 'all' ? EXEC_IDS.includes(seat) : decision.approver === seat;
+}
+
+// ---------- API ----------
+async function handleApi(req, res, url) {
+  const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
+  const resource = parts[1];
+  const id = parts[2];
+
+  if (resource === 'login' && req.method === 'POST') {
+    const ip = req.socket.remoteAddress || 'unknown';
+    if (loginRateLimited(ip)) return send(res, 429, { error: 'Too many attempts. Try again later.' });
+    const body = await readBody(req);
+    const seat = clean(body.seat, 40);
+    if (!SEAT_IDS.has(seat) || !PASSCODES[seat] || !safeEqual(body.passcode || '', PASSCODES[seat])) {
+      loginAttempts.get(ip).push(Date.now());
+      return send(res, 403, { error: 'Executive-only. That seat and passcode do not match.' });
+    }
+    if (!SESSION_SECRET) return send(res, 500, { error: 'SESSION_SECRET is not configured.' });
+    return send(res, 200, { seat }, {
+      'Set-Cookie': `ce_session=${encodeURIComponent(signSession(seat))}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`,
+    });
+  }
+  if (resource === 'logout' && req.method === 'POST') {
+    return send(res, 200, { ok: true }, { 'Set-Cookie': 'ce_session=; HttpOnly; Path=/; Max-Age=0' });
+  }
+  if (resource === 'seats' && req.method === 'GET') {
+    return send(res, 200, { seats: SEATS }); // names/roles only, for the sign-in screen
+  }
+
+  const seat = seatFromRequest(req);
+  if (!seat) return send(res, 403, { error: 'Executive-only. Sign in with your seat passcode.' });
+
+  if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
+  if (resource === 'state' && req.method === 'GET') {
+    return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...state });
+  }
+
+  const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
+
+  // Chat
+  if (resource === 'messages') {
+    if (req.method === 'POST') {
+      const text = clean(body.body);
+      if (!text) return send(res, 400, { error: 'Message is empty.' });
+      const replyTo = body.reply_to && state.messages.some(m => m.id === body.reply_to) ? body.reply_to : null;
+      const msg = { id: crypto.randomUUID(), seat, body: text, reply_to: replyTo, created_at: nowIso() };
+      state.messages.push(msg); await persist();
+      return send(res, 201, msg);
+    }
+    if (req.method === 'DELETE' && id) {
+      const m = state.messages.find(x => x.id === id);
+      if (!m) return send(res, 404, { error: 'Not found.' });
+      if (m.seat !== seat) return send(res, 403, { error: 'You can only delete your own messages.' });
+      state.messages = state.messages.filter(x => x.id !== id); await persist();
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  // Tasks
+  if (resource === 'tasks') {
+    if (req.method === 'POST') {
+      const title = clean(body.title, 300);
+      if (!title) return send(res, 400, { error: 'Title is required.' });
+      const assignee = SEAT_IDS.has(body.assignee) ? body.assignee : seat;
+      const task = { id: crypto.randomUUID(), title, detail: clean(body.detail), assignee, status: 'open', created_by: seat, created_at: nowIso() };
+      state.tasks.push(task); await persist();
+      return send(res, 201, task);
+    }
+    if (req.method === 'PATCH' && id) {
+      const t = state.tasks.find(x => x.id === id);
+      if (!t) return send(res, 404, { error: 'Not found.' });
+      if (body.status) t.status = body.status === 'done' ? 'done' : 'open';
+      if (body.assignee && SEAT_IDS.has(body.assignee)) t.assignee = body.assignee;
+      if (body.title) t.title = clean(body.title, 300);
+      if (body.detail !== undefined) t.detail = clean(body.detail);
+      await persist();
+      return send(res, 200, t);
+    }
+    if (req.method === 'DELETE' && id) {
+      const t = state.tasks.find(x => x.id === id);
+      if (!t) return send(res, 404, { error: 'Not found.' });
+      if (t.created_by !== seat && t.assignee !== seat) return send(res, 403, { error: 'Only the creator or assignee can delete this task.' });
+      state.tasks = state.tasks.filter(x => x.id !== id); await persist();
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  // Notes
+  if (resource === 'notes') {
+    if (req.method === 'POST') {
+      const title = clean(body.title, 300), text = clean(body.body, 20000);
+      if (!title && !text) return send(res, 400, { error: 'Note is empty.' });
+      const note = { id: crypto.randomUUID(), title, body: text, created_by: seat, created_at: nowIso(), updated_at: nowIso() };
+      state.notes.push(note); await persist();
+      return send(res, 201, note);
+    }
+    if ((req.method === 'PATCH' || req.method === 'DELETE') && id) {
+      const n = state.notes.find(x => x.id === id);
+      if (!n) return send(res, 404, { error: 'Not found.' });
+      if (n.created_by !== seat) return send(res, 403, { error: 'Only the author can change this note.' });
+      if (req.method === 'DELETE') state.notes = state.notes.filter(x => x.id !== id);
+      else { if (body.title !== undefined) n.title = clean(body.title, 300); if (body.body !== undefined) n.body = clean(body.body, 20000); n.updated_at = nowIso(); }
+      await persist();
+      return send(res, 200, req.method === 'DELETE' ? { ok: true } : n);
+    }
+  }
+
+  // Meetings
+  if (resource === 'meetings') {
+    if (req.method === 'POST') {
+      const title = clean(body.title, 300);
+      if (!title || !body.starts_at) return send(res, 400, { error: 'Title and start time are required.' });
+      const attendees = Array.isArray(body.attendees) ? body.attendees.filter(a => SEAT_IDS.has(a)) : [];
+      const mtg = { id: crypto.randomUUID(), title, starts_at: clean(body.starts_at, 60), attendees, detail: clean(body.detail), created_by: seat, created_at: nowIso() };
+      state.meetings.push(mtg); await persist();
+      return send(res, 201, mtg);
+    }
+    if (req.method === 'DELETE' && id) {
+      const m = state.meetings.find(x => x.id === id);
+      if (!m) return send(res, 404, { error: 'Not found.' });
+      if (m.created_by !== seat) return send(res, 403, { error: 'Only the organizer can delete this meeting.' });
+      state.meetings = state.meetings.filter(x => x.id !== id); await persist();
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  // Clients
+  if (resource === 'clients') {
+    if (req.method === 'POST') {
+      const name = clean(body.name, 300);
+      if (!name) return send(res, 400, { error: 'Client name is required.' });
+      const client = { id: crypto.randomUUID(), name, company: clean(body.company, 300), contact: clean(body.contact, 300), status: clean(body.status, 60) || 'active', detail: clean(body.detail), owner: SEAT_IDS.has(body.owner) ? body.owner : seat, created_by: seat, created_at: nowIso() };
+      state.clients.push(client); await persist();
+      return send(res, 201, client);
+    }
+    if (req.method === 'PATCH' && id) {
+      const c = state.clients.find(x => x.id === id);
+      if (!c) return send(res, 404, { error: 'Not found.' });
+      for (const f of ['name', 'company', 'contact', 'status', 'detail']) if (body[f] !== undefined) c[f] = clean(body[f], f === 'detail' ? 4000 : 300);
+      if (body.owner && SEAT_IDS.has(body.owner)) c.owner = body.owner;
+      await persist();
+      return send(res, 200, c);
+    }
+    if (req.method === 'DELETE' && id) {
+      const c = state.clients.find(x => x.id === id);
+      if (!c) return send(res, 404, { error: 'Not found.' });
+      if (c.created_by !== seat) return send(res, 403, { error: 'Only the seat that added this client can delete it.' });
+      state.clients = state.clients.filter(x => x.id !== id); await persist();
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  // Decisions & approvals
+  if (resource === 'decisions') {
+    if (req.method === 'POST' && !id) {
+      const title = clean(body.title, 300);
+      if (!title) return send(res, 400, { error: 'Title is required.' });
+      const approver = body.approver === 'all' || SEAT_IDS.has(body.approver) ? body.approver : 'all';
+      const d = { id: crypto.randomUUID(), title, detail: clean(body.detail), approver, status: 'pending', created_by: seat, decided_by: null, created_at: nowIso(), decided_at: null };
+      state.decisions.push(d); await persist();
+      return send(res, 201, d);
+    }
+    if (id && parts[3] && req.method === 'POST') {
+      const d = state.decisions.find(x => x.id === id);
+      if (!d) return send(res, 404, { error: 'Not found.' });
+      if (!canDecide(d, seat)) return send(res, 403, { error: 'Only the named approver can decide this.' });
+      const action = parts[3];
+      if (action === 'approve') d.status = 'approved';
+      else if (action === 'reject') d.status = 'rejected';
+      else if (action === 'reopen') d.status = 'pending';
+      else return send(res, 400, { error: 'Unknown action.' });
+      d.decided_by = action === 'reopen' ? null : seat;
+      d.decided_at = action === 'reopen' ? null : nowIso();
+      await persist();
+      return send(res, 200, d);
+    }
+    if (req.method === 'DELETE' && id) {
+      const d = state.decisions.find(x => x.id === id);
+      if (!d) return send(res, 404, { error: 'Not found.' });
+      if (!canDecide(d, seat) && d.created_by !== seat) return send(res, 403, { error: 'Only the approver or creator can delete this decision.' });
+      state.decisions = state.decisions.filter(x => x.id !== id); await persist();
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  // Training progress — own seat only
+  if (resource === 'training' && req.method === 'POST') {
+    if (body.seat && body.seat !== seat) return send(res, 403, { error: 'You can only mark your own training progress.' });
+    const mod = TRAINING_MODULES.find(m => m.id === body.module);
+    if (!mod) return send(res, 400, { error: 'Unknown module.' });
+    let row = state.training.find(t => t.seat === seat && t.module === mod.id);
+    if (!row) { row = { id: `${seat}:${mod.id}`, seat, module: mod.id, done: false, updated_at: nowIso() }; state.training.push(row); }
+    row.done = !!body.done;
+    row.updated_at = nowIso();
+    await persist();
+    return send(res, 200, row);
+  }
+
+  return send(res, 404, { error: 'Not found.' });
+}
+
+const INDEX = path.join(__dirname, 'public', 'index.html');
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
+    if (url.pathname === '/healthz') return send(res, 200, { ok: true });
+    return send(res, 200, fs.readFileSync(INDEX, 'utf8'));
+  } catch (e) {
+    console.error(e);
+    return send(res, 500, { error: 'Server error.' });
+  }
+});
+
+initStorage().then(() => {
+  server.listen(PORT, () => console.log(`Celestial Executive listening on :${PORT}`));
+}).catch(e => { console.error('Storage init failed:', e.message); process.exit(1); });

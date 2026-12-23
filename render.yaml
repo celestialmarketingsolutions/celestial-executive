@@ -1,0 +1,21 @@
+# Render Blueprint — Celestial Executive (free web service, no payments)
+# Env var values are set in the Render dashboard / API at deploy time, never committed.
+services:
+  - type: web
+    name: celestial-executive
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      - key: SEAT_PASSCODES_JSON
+        sync: false
+      - key: SEAT_TOKENS_JSON
+        sync: false

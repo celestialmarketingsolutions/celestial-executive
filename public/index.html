@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Celestial Executive</title>
+<style>
+  :root { --bg:#0b0e1a; --card:#141a2e; --line:#26304f; --text:#e8ecf8; --muted:#9aa6c7; --accent:#c9a227; --ok:#3fae6a; --bad:#d9534f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 18px; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+  h1 { font-size:20px; margin:0; letter-spacing:.5px; } h1 span { color:var(--accent); }
+  nav { display:flex; gap:6px; padding:10px 14px; flex-wrap:wrap; border-bottom:1px solid var(--line); }
+  nav button { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 14px; cursor:pointer; }
+  nav button.active { border-color:var(--accent); color:var(--accent); }
+  main { padding:16px; max-width:980px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px; }
+  .muted { color:var(--muted); font-size:13px; }
+  input, textarea, select { width:100%; background:#0d1224; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px; margin:4px 0 10px; }
+  button.primary { background:var(--accent); color:#141414; border:0; border-radius:8px; padding:9px 16px; font-weight:600; cursor:pointer; }
+  button.small { background:#0d1224; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px 10px; cursor:pointer; margin-right:6px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; } .row > * { flex:1; min-width:160px; }
+  .quote { border-left:3px solid var(--accent); padding:4px 10px; color:var(--muted); margin:6px 0; font-size:14px; }
+  .tag { display:inline-block; border:1px solid var(--line); border-radius:20px; padding:1px 9px; font-size:12px; color:var(--muted); margin-right:6px; }
+  .approved { color:var(--ok); } .rejected { color:var(--bad); } .pending { color:var(--accent); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  #login { max-width:420px; margin:8vh auto; padding:16px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="login">
+  <div class="card">
+    <h1>Celestial <span>Executive</span></h1>
+    <p class="muted">Executive-only. Six seats: Jimmy, Tim, Teddy, Celestial, Nautilus, Ascsyndicate Celestial.</p>
+    <label>Seat</label><select id="login-seat"></select>
+    <label>Passcode</label><input id="login-pass" type="password" autocomplete="current-password">
+    <button class="primary" id="login-btn">Sign in</button>
+    <p class="muted" id="login-err"></p>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <h1>Celestial <span>Executive</span></h1>
+    <div><span class="muted" id="who"></span> <button class="small" id="logout">Sign out</button></div>
+  </header>
+  <nav id="tabs"></nav>
+  <main id="view"></main>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S = null, tab = 'overview', replyTo = null;
+const TABS = [['overview','Overview'],['chat','Chat'],['tasks','Tasks'],['notes','Notes'],['calendar','Calendar'],['clients','Clients'],['decisions','Decisions & approvals'],['training','Executive Training']];
+const seatName = id => (S.seats.find(s => s.id === id) || {}).name || id;
+const fmt = iso => iso ? new Date(iso).toLocaleString() : '';
+
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: {'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+}
+async function load() { S = await api('GET', '/api/state'); render(); }
+
+async function boot() {
+  const { seats } = await api('GET', '/api/seats');
+  $('#login-seat').innerHTML = seats.map(s => `<option value="${s.id}">${esc(s.name)} — ${esc(s.role)}</option>`).join('');
+  try { await load(); showApp(); } catch { /* stay on login */ }
+}
+function showApp() {
+  $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
+  $('#who').textContent = seatName(S.seat);
+  $('#tabs').innerHTML = TABS.map(([id,label]) => `<button data-tab="${id}" class="${id===tab?'active':''}">${label}</button>`).join('');
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; showApp(); });
+  render();
+}
+$('#login-btn').onclick = async () => {
+  try {
+    await api('POST', '/api/login', { seat: $('#login-seat').value, passcode: $('#login-pass').value });
+    await load(); showApp();
+  } catch (e) { $('#login-err').textContent = e.message; }
+};
+$('#logout').onclick = async () => { await api('POST', '/api/logout'); location.reload(); };
+
+function seatOptions(selected) {
+  return S.seats.map(s => `<option value="${s.id}" ${s.id===selected?'selected':''}>${esc(s.name)}</option>`).join('');
+}
+
+function render() {
+  if (!S) return;
+  const v = $('#view');
+  if (tab === 'overview') {
+    const cards = S.seats.map(seat => {
+      const open = S.tasks.filter(t => t.assignee === seat.id && t.status === 'open');
+      const dec = S.decisions.filter(d => d.status === 'pending' && (d.approver === seat.id || (d.approver === 'all' && seat.executive)));
+      const done = S.training.filter(t => t.seat === seat.id && t.done).length;
+      return `<div class="card"><strong>${esc(seat.name)}</strong><div class="muted">${esc(seat.role)}</div>
+        <p>${open.length} open task(s)${open.length ? ': ' + open.map(t => esc(t.title)).join('; ') : ''}</p>
+        <p>${dec.length} decision(s) waiting</p><p class="muted">Training ${done}/${S.modules.length}</p></div>`;
+    }).join('');
+    const upcoming = S.meetings.filter(m => new Date(m.starts_at) >= new Date()).sort((a,b) => a.starts_at.localeCompare(b.starts_at));
+    v.innerHTML = `<div class="grid">${cards}</div>
+      <div class="card"><strong>Upcoming meetings</strong>${upcoming.length ? upcoming.map(m => `<p>${esc(m.title)} — ${fmt(m.starts_at)} <span class="muted">(${m.attendees.map(seatName).join(', ')})</span></p>`).join('') : '<p class="muted">None scheduled.</p>'}</div>`;
+  }
+
+  if (tab === 'chat') {
+    const byId = Object.fromEntries(S.messages.map(m => [m.id, m]));
+    v.innerHTML = S.messages.map(m => `<div class="card">
+        <strong>${esc(seatName(m.seat))}</strong> <span class="muted">${fmt(m.created_at)}</span>
+        ${m.reply_to && byId[m.reply_to] ? `<div class="quote">${esc(seatName(byId[m.reply_to].seat))}: ${esc(byId[m.reply_to].body)}</div>` : ''}
+        <p>${esc(m.body)}</p>
+        <button class="small" data-reply="${m.id}">Reply</button>
+        ${m.seat === S.seat ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
+      </div>`).join('') +
+      `<div class="card">${replyTo ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
+        <textarea id="chat-body" rows="3" placeholder="Message as ${esc(seatName(S.seat))}…"></textarea>
+        <button class="primary" id="chat-send">Post</button></div>`;
+    v.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { replyTo = b.dataset.reply; render(); });
+    v.querySelectorAll('[data-delmsg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/messages/' + b.dataset.delmsg); load(); });
+    const cancel = $('#cancel-reply'); if (cancel) cancel.onclick = () => { replyTo = null; render(); };
+    $('#chat-send').onclick = async () => {
+      await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo });
+      replyTo = null; load();
+    };
+  }
+
+  if (tab === 'tasks') {
+    v.innerHTML = `<div class="card"><strong>New task</strong>
+        <input id="task-title" placeholder="Title"><textarea id="task-detail" rows="2" placeholder="Detail"></textarea>
+        <label>Assign to</label><select id="task-assignee">${seatOptions(S.seat)}</select>
+        <button class="primary" id="task-add">Add task</button></div>` +
+      S.tasks.map(t => `<div class="card">
+        <strong style="${t.status==='done'?'text-decoration:line-through':''}">${esc(t.title)}</strong>
+        <span class="tag">${esc(seatName(t.assignee))}</span><span class="tag">${t.status}</span>
+        ${t.detail ? `<p>${esc(t.detail)}</p>` : ''}
+        <div class="muted">Created by ${esc(seatName(t.created_by))} · ${fmt(t.created_at)}</div>
+        <button class="small" data-toggle="${t.id}">${t.status==='done'?'Reopen':'Mark done'}</button>
+        <button class="small" data-deltask="${t.id}">Delete</button></div>`).join('');
+    $('#task-add').onclick = async () => { await api('POST', '/api/tasks', { title: $('#task-title').value, detail: $('#task-detail').value, assignee: $('#task-assignee').value }); load(); };
+    v.querySelectorAll('[data-toggle]').forEach(b => b.onclick = async () => {
+      const t = S.tasks.find(x => x.id === b.dataset.toggle);
+      await api('PATCH', '/api/tasks/' + t.id, { status: t.status === 'done' ? 'open' : 'done' }); load();
+    });
+    v.querySelectorAll('[data-deltask]').forEach(b => b.onclick = async () => { try { await api('DELETE', '/api/tasks/' + b.dataset.deltask); load(); } catch(e){ alert(e.message); } });
+  }
+
+  if (tab === 'notes') {
+    v.innerHTML = `<div class="card"><strong>New note</strong>
+        <input id="note-title" placeholder="Title"><textarea id="note-body" rows="4" placeholder="Note"></textarea>
+        <button class="primary" id="note-add">Save note</button></div>` +
+      S.notes.map(n => `<div class="card"><strong>${esc(n.title)}</strong>
+        <div class="muted">${esc(seatName(n.created_by))} · ${fmt(n.updated_at)}</div><p>${esc(n.body)}</p>
+        ${n.created_by === S.seat ? `<button class="small" data-delnote="${n.id}">Delete</button>` : ''}</div>`).join('');
+    $('#note-add').onclick = async () => { await api('POST', '/api/notes', { title: $('#note-title').value, body: $('#note-body').value }); load(); };
+    v.querySelectorAll('[data-delnote]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/notes/' + b.dataset.delnote); load(); });
+  }
+
+  if (tab === 'calendar') {
+    const sorted = [...S.meetings].sort((a,b) => a.starts_at.localeCompare(b.starts_at));
+    v.innerHTML = `<div class="card"><strong>Schedule a meeting</strong>
+        <input id="mtg-title" placeholder="Title">
+        <div class="row"><div><label>Starts</label><input id="mtg-start" type="datetime-local"></div>
+        <div><label>Attendees (Ctrl/Cmd-click for several)</label><select id="mtg-att" multiple size="6">${seatOptions()}</select></div></div>
+        <textarea id="mtg-detail" rows="2" placeholder="Agenda / detail"></textarea>
+        <button class="primary" id="mtg-add">Schedule</button></div>` +
+      sorted.map(m => `<div class="card"><strong>${esc(m.title)}</strong>
+        <div class="muted">${fmt(m.starts_at)} · ${m.attendees.map(seatName).join(', ') || 'no attendees listed'} · organized by ${esc(seatName(m.created_by))}</div>
+        ${m.detail ? `<p>${esc(m.detail)}</p>` : ''}
+        ${m.created_by === S.seat ? `<button class="small" data-delmtg="${m.id}">Delete</button>` : ''}</div>`).join('');
+    $('#mtg-add').onclick = async () => {
+      const att = [...$('#mtg-att').selectedOptions].map(o => o.value);
+      await api('POST', '/api/meetings', { title: $('#mtg-title').value, starts_at: new Date($('#mtg-start').value).toISOString(), attendees: att, detail: $('#mtg-detail').value });
+      load();
+    };
+    v.querySelectorAll('[data-delmtg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/meetings/' + b.dataset.delmtg); load(); });
+  }
+
+  if (tab === 'clients') {
+    v.innerHTML = `<div class="card"><strong>Add client</strong>
+        <div class="row"><input id="cl-name" placeholder="Name"><input id="cl-company" placeholder="Company"></div>
+        <div class="row"><input id="cl-contact" placeholder="Contact"><input id="cl-status" placeholder="Status (active, lead…)"></div>
+        <label>Owner</label><select id="cl-owner">${seatOptions(S.seat)}</select>
+        <textarea id="cl-detail" rows="2" placeholder="Notes"></textarea>
+        <button class="primary" id="cl-add">Add client</button></div>` +
+      S.clients.map(c => `<div class="card"><strong>${esc(c.name)}</strong>${c.company ? ' — ' + esc(c.company) : ''}
+        <span class="tag">${esc(c.status)}</span><span class="tag">owner: ${esc(seatName(c.owner))}</span>
+        ${c.contact ? `<div class="muted">${esc(c.contact)}</div>` : ''}${c.detail ? `<p>${esc(c.detail)}</p>` : ''}
+        ${c.created_by === S.seat ? `<button class="small" data-delcl="${c.id}">Delete</button>` : ''}</div>`).join('');
+    $('#cl-add').onclick = async () => {
+      await api('POST', '/api/clients', { name: $('#cl-name').value, company: $('#cl-company').value, contact: $('#cl-contact').value, status: $('#cl-status').value, owner: $('#cl-owner').value, detail: $('#cl-detail').value });
+      load();
+    };
+    v.querySelectorAll('[data-delcl]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/clients/' + b.dataset.delcl); load(); });
+  }
+
+  if (tab === 'decisions') {
+    const execs = S.seats.filter(s => s.executive);
+    const canDecide = d => d.approver === 'all' ? execs.some(e => e.id === S.seat) : d.approver === S.seat;
+    v.innerHTML = `<div class="card"><strong>Raise a decision</strong>
+        <input id="dec-title" placeholder="Title"><textarea id="dec-detail" rows="2" placeholder="Detail"></textarea>
+        <label>Approver</label><select id="dec-approver"><option value="all">All three executives (any one decides)</option>${seatOptions()}</select>
+        <button class="primary" id="dec-add">Raise</button></div>` +
+      S.decisions.map(d => `<div class="card"><strong>${esc(d.title)}</strong>
+        <span class="tag ${d.status}">${d.status}</span>
+        <div class="muted">Approver: ${d.approver === 'all' ? 'all three executives' : esc(seatName(d.approver))} · raised by ${esc(seatName(d.created_by))}${d.decided_by ? ' · decided by ' + esc(seatName(d.decided_by)) + ' ' + fmt(d.decided_at) : ''}</div>
+        ${d.detail ? `<p>${esc(d.detail)}</p>` : ''}
+        ${canDecide(d) ? `<button class="small" data-dec="approve:${d.id}">Approve</button><button class="small" data-dec="reject:${d.id}">Reject</button><button class="small" data-dec="reopen:${d.id}">Reopen</button>` : '<span class="muted">Only the named approver can decide this.</span>'}
+        </div>`).join('');
+    $('#dec-add').onclick = async () => { await api('POST', '/api/decisions', { title: $('#dec-title').value, detail: $('#dec-detail').value, approver: $('#dec-approver').value }); load(); };
+    v.querySelectorAll('[data-dec]').forEach(b => b.onclick = async () => {
+      const [action, id] = b.dataset.dec.split(':');
+      try { await api('POST', `/api/decisions/${id}/${action}`, {}); load(); } catch(e){ alert(e.message); }
+    });
+  }
+
+  if (tab === 'training') {
+    v.innerHTML = S.modules.map((m, i) => {
+      const mine = S.training.find(t => t.seat === S.seat && t.module === m.id);
+      const others = S.seats.map(s => `${esc(s.name)}: ${S.training.some(t => t.seat === s.id && t.module === m.id && t.done) ? '✓' : '—'}`).join(' · ');
+      return `<div class="card"><strong>${i + 1}. ${esc(m.title)}</strong><p>${esc(m.summary)}</p>
+        <div class="muted">${others}</div>
+        <button class="small" data-mod="${m.id}">${mine && mine.done ? 'Mark not done' : 'Mark done (my progress)'}</button></div>`;
+    }).join('');
+    v.querySelectorAll('[data-mod]').forEach(b => b.onclick = async () => {
+      const cur = S.training.find(t => t.seat === S.seat && t.module === b.dataset.mod);
+      await api('POST', '/api/training', { module: b.dataset.mod, done: !(cur && cur.done) }); load();
+    });
+  }
+}
+boot();
+</script>
+</body>
+</html>
