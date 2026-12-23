@@ -122,7 +122,6 @@ async function boot() {
 function showApp() {
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
   $('#who').textContent = seatName(S.seat);
-  $('#tabs').innerHTML = TABS.map(([id,label]) => `<button data-tab="${id}" class="${id===tab?'active':''}">${label}</button>`).join('');
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; showApp(); });
   render();
 }
@@ -165,6 +164,11 @@ function seatOptions(selected) {
 function render() {
   if (!S) return;
   const v = $('#view');
+  const unread = S.messages.filter(m => m.seat !== S.seat && !(m.read_by || []).includes(S.seat)).length;
+  document.title = unread ? `(${unread}) Celestial Executive` : 'Celestial Executive';
+  $('#tabs').innerHTML = TABS.map(([id,label]) => `<button data-tab="${id}" class="${id===tab?'active':''}">${label}${id === 'chat' && unread ? ` <span style="background:#d9534f;color:#fff;border-radius:10px;padding:0 7px;font-size:12px">${unread}</span>` : ''}</button>`).join('');
+  if (tab === 'chat' && unread) api('POST', '/api/messages/read', {}).then(() => { S.messages.forEach(m => { m.read_by = m.read_by || []; if (!m.read_by.includes(S.seat)) m.read_by.push(S.seat); }); }).catch(() => {});
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; render(); });
   if (tab === 'overview') {
     const cards = S.seats.map(seat => {
       const open = S.tasks.filter(t => t.assignee === seat.id && t.status === 'open');
@@ -190,9 +194,11 @@ function render() {
         ${m.attachment ? (m.attachment.type.startsWith('image/') ? `<img src="/api/files/${m.attachment.id}" alt="${esc(m.attachment.name)}" style="max-width:100%;border-radius:10px">` : m.attachment.type.startsWith('video/') ? `<video src="/api/files/${m.attachment.id}" controls style="max-width:100%;border-radius:10px"></video>` : `<a href="/api/files/${m.attachment.id}" target="_blank" style="color:var(--accent)">📎 ${esc(m.attachment.name)}</a>`) : ''}
         ${m.ai_status === 'waiting' ? `<span class="tag pending">⏳ Waiting on ${(m.ai_ping||[]).map(seatName).join(', ')}</span>` : ''}
         ${m.ai_status === 'answered' ? `<span class="tag approved">✓ AI answered</span>` : ''}
+        ${m.seat === S.seat ? `<span class="tag">${(m.read_by||[]).filter(r => r !== S.seat).length ? '✓✓ Read by ' + (m.read_by||[]).filter(r => r !== S.seat).map(seatName).join(', ') : '✓ Delivered'}</span>` : (!(m.read_by||[]).includes(S.seat) ? '<span class="tag pending">● Unread</span>' : '<span class="tag approved">✓✓ Read</span>')}
         <button class="small" data-reply="${m.id}">Reply</button>
         ${m.seat === S.seat ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
       </div>`).join('') +
+      ((S.typing && S.typing.length) ? `<div class="muted" style="margin:4px 2px">✍️ ${S.typing.map(seatName).join(', ')} ${S.typing.length > 1 ? 'are' : 'is'} typing…</div>` : '') +
       `<div class="card">${replyTo ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
         <div class="muted" style="margin-bottom:6px">Ping an AI for a reply:</div>
         <div style="margin-bottom:8px">
@@ -208,6 +214,8 @@ function render() {
     v.querySelectorAll('[data-delmsg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/messages/' + b.dataset.delmsg); load(); });
     const cancel = $('#cancel-reply'); if (cancel) cancel.onclick = () => { replyTo = null; render(); };
     v.querySelectorAll('[data-ping]').forEach(b => b.onclick = () => { const t = $('#chat-body'); t.value = b.dataset.ping + t.value; t.focus(); });
+    let lastTypePing = 0;
+    $('#chat-body').addEventListener('input', () => { const now = Date.now(); if (now - lastTypePing > 2000) { lastTypePing = now; api('POST', '/api/typing', {}).catch(() => {}); } });
     const cs = $('#chat-search');
     cs.oninput = () => { window._chatQ = cs.value; const pos = cs.selectionStart; render(); const n = $('#chat-search'); n.focus(); n.setSelectionRange(pos, pos); };
     $('#chat-file').onchange = () => { const f = $('#chat-file').files[0]; $('#chat-file-name').textContent = f ? '📎 ' + f.name + ' (' + (f.size/1048576).toFixed(1) + ' MB)' : ''; };
@@ -336,14 +344,14 @@ setInterval(async () => {
   const draft = $('#chat-body') ? $('#chat-body').value : null;
   const focused = document.activeElement && document.activeElement.id === 'chat-body';
   try { const fresh = await api('GET', '/api/state');
-    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages)) {
+    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages) || JSON.stringify(fresh.typing) !== JSON.stringify(S.typing)) {
       const known = new Set(S.messages.map(m => m.id));
       const incoming = fresh.messages.filter(m => !known.has(m.id) && m.seat !== S.seat);
       S = fresh; render();
       if (incoming.length) ding(true);
       if (draft !== null && $('#chat-body')) { $('#chat-body').value = draft; if (focused) $('#chat-body').focus(); } }
   } catch {}
-}, 5000);
+}, 2000);
 boot();
 </script>
 </body>

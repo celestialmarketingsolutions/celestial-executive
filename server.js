@@ -50,6 +50,7 @@ for (const [seat, tok] of Object.entries(TOKENS)) if (SEAT_IDS.has(seat) && tok)
 
 const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training', 'push_subs', 'settings', 'files'];
 let state = null;
+const typingMap = {};
 let pgPool = null;
 
 function seedState() {
@@ -243,7 +244,7 @@ async function handleApi(req, res, url) {
 
   if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
   if (resource === 'state' && req.method === 'GET') {
-    const { push_subs, settings, files, ...pub } = state; return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...pub });
+    const { push_subs, settings, files, ...pub } = state; const typing = Object.entries(typingMap).filter(([k,t]) => Date.now() - t < 4000 && k !== seat).map(([k]) => k); return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, typing, ...pub });
   }
 
   if (resource === 'push' && id === 'key' && req.method === 'GET') {
@@ -251,6 +252,13 @@ async function handleApi(req, res, url) {
     return send(res, 200, { publicKey: keys ? keys.publicKey : null });
   }
   const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
+  if (resource === 'typing' && req.method === 'POST') { typingMap[seat] = Date.now(); return send(res, 200, { ok: true }); }
+  if (resource === 'messages' && id === 'read' && req.method === 'POST') {
+    let changed = false;
+    for (const m of state.messages) { m.read_by = m.read_by || []; if (m.seat !== seat && !m.read_by.includes(seat)) { m.read_by.push(seat); changed = true; } }
+    if (changed) await persist();
+    return send(res, 200, { ok: true });
+  }
   if (resource === 'files' && req.method === 'POST') {
     const name = clean(body.name, 200) || 'file';
     const type = clean(body.type, 100) || 'application/octet-stream';
@@ -290,7 +298,7 @@ async function handleApi(req, res, url) {
       mentions.delete(seat);
       const aiPing = [...mentions].filter(m => AI_SEATS.includes(m));
       const att = body.attachment && state.files.some(f => f.id === body.attachment.id) ? { id: body.attachment.id, name: clean(body.attachment.name, 200), type: clean(body.attachment.type, 100) } : null;
-      const msg = { id: crypto.randomUUID(), seat, body: text, attachment: att, reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
+      const msg = { id: crypto.randomUUID(), seat, body: text, attachment: att, read_by: [seat], reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
       if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') orig.ai_status = 'answered'; }
       state.messages.push(msg); await persist(); sendPush(msg).catch(() => {});
       return send(res, 201, msg);
