@@ -56,7 +56,7 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let S = null, tab = 'overview', replyTo = null;
-const TABS = [['overview','Overview'],['chat','Chat'],['tasks','Tasks'],['notes','Notes'],['calendar','Calendar'],['clients','Clients'],['decisions','Decisions & approvals'],['training','Executive Training']];
+const TABS = [['overview','Overview'],['chat','Chat'],['tasks','Tasks'],['notes','Notes'],['calendar','Calendar'],['clients','Clients'],['decisions','Decisions & approvals'],['training','Executive Training'],['websites','Websites']];
 const seatName = id => (S.seats.find(s => s.id === id) || {}).name || id;
 const fmt = iso => iso ? new Date(iso).toLocaleString() : '';
 
@@ -323,6 +323,21 @@ function render() {
       const [action, id] = b.dataset.dec.split(':');
       try { await api('POST', `/api/decisions/${id}/${action}`, {}); load(); } catch(e){ alert(e.message); }
     });
+  }
+
+  if (tab === 'websites') {
+    const sites = [
+      ['💎 Crystals', 'Celestial Veil of Wisdom', 'https://celestialveilofwisdom.net', 'Crystal shop — Celestial Veil of Wisdom division'],
+      ['📣 Marketing', 'Celestial Marketing Solutions', 'https://celestialmarketingsolutions.net', 'Digital marketing services — CMS division'],
+      ['🛍️ Physical Products', 'Atom & Ink Science World', 'https://atomandinkscienceworld.com', 'Science Collection comic editions — physical products'],
+      ['💾 Digital Products', 'DigitalCelestia', 'https://digitalcelestia.net', 'Digital downloads — DigitalCelestia division'],
+      ['👑 Executive', 'Celestial Executive', 'https://celestial-executive.onrender.com', 'This executive app — Jimmy, Tim, Teddy and their Muses'],
+    ];
+    const divisions = [...new Set(sites.map(s => s[0]))];
+    v.innerHTML = divisions.map(d => `<div class="card"><strong>${d}</strong>` +
+      sites.filter(s => s[0] === d).map(s => `<p style="margin:10px 0 2px"><strong>${esc(s[1])}</strong></p><p style="margin:0"><a href="${s[2]}" target="_blank" rel="noopener" style="color:var(--accent)">${s[2].replace('https://','')}</a></p><div class="muted">${esc(s[3])}</div>`).join('') +
+      '</div>').join('') +
+      '<div class="card muted">SafePace No Slip (safepacenoslip.com) is not live yet — it will be added here when it launches.</div>';
   }
 
   if (tab === 'training') {
