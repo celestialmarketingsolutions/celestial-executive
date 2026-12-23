@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Celestial Executive</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#0b1020">
 <style>
   :root { --bg:#0b0e1a; --card:#141a2e; --line:#26304f; --text:#e8ecf8; --muted:#9aa6c7; --accent:#c9a227; --ok:#3fae6a; --bad:#d9534f; }
   * { box-sizing:border-box; }
@@ -43,7 +45,7 @@
 <div id="app" class="hidden">
   <header>
     <h1>Celestial <span>Executive</span></h1>
-    <div><span class="muted" id="who"></span> <button class="small" id="logout">Sign out</button></div>
+    <div><span class="muted" id="who"></span> <button class="small" id="sound-btn">🔔 Sound on</button> <button class="small" id="notify-btn">📱 Phone notifications</button> <button class="small" id="logout">Sign out</button></div>
   </header>
   <nav id="tabs"></nav>
   <main id="view"></main>
@@ -56,6 +58,52 @@ let S = null, tab = 'overview', replyTo = null;
 const TABS = [['overview','Overview'],['chat','Chat'],['tasks','Tasks'],['notes','Notes'],['calendar','Calendar'],['clients','Clients'],['decisions','Decisions & approvals'],['training','Executive Training']];
 const seatName = id => (S.seats.find(s => s.id === id) || {}).name || id;
 const fmt = iso => iso ? new Date(iso).toLocaleString() : '';
+
+
+// --- notification sound + phone push ---
+let soundOn = localStorage.getItem('ce-sound') !== 'off';
+let audioCtx = null;
+function ding(incoming) {
+  if (!soundOn) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    const notes = incoming ? [880, 1318] : [660];
+    notes.forEach((f, i) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, audioCtx.currentTime + i * 0.12);
+      g.gain.exponentialRampToValueAtTime(0.25, audioCtx.currentTime + i * 0.12 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + i * 0.12 + 0.35);
+      o.connect(g).connect(audioCtx.destination);
+      o.start(audioCtx.currentTime + i * 0.12); o.stop(audioCtx.currentTime + i * 0.12 + 0.4);
+    });
+    if (navigator.vibrate) navigator.vibrate(incoming ? [80, 40, 80] : 40);
+  } catch {}
+}
+function urlB64ToUint8(b64) {
+  const pad = '='.repeat((4 - b64.length % 4) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+}
+async function enablePush() {
+  const btn = $('#notify-btn');
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) { alert('Phone notifications are not supported in this browser. On iPhone, add this app to your Home Screen first, then tap this again.'); return; }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { alert('Notifications were not allowed. Allow them in your browser settings, then tap again.'); return; }
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    const { publicKey } = await api('GET', '/api/push/key');
+    if (!publicKey) { alert('Push is not configured on the server yet.'); return; }
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8(publicKey) });
+    await api('POST', '/api/push/subscribe', { subscription: sub.toJSON() });
+    btn.textContent = '📱 Notifications on ✓';
+    ding(true);
+    alert('Phone notifications are on. You will get a notification for new executive chat messages even when the app is closed.');
+  } catch (e) { alert('Could not turn on notifications: ' + e.message); }
+}
 
 async function api(method, path, body) {
   const r = await fetch(path, { method, headers: {'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined });
@@ -88,6 +136,12 @@ async function doLogin() {
 $('#login-btn').onclick = doLogin;
 $('#login-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 $('#logout').onclick = async () => { await api('POST', '/api/logout'); location.reload(); };
+const soundBtn = $('#sound-btn');
+const paintSound = () => soundBtn.textContent = soundOn ? '🔔 Sound on' : '🔕 Sound off';
+paintSound();
+soundBtn.onclick = () => { soundOn = !soundOn; localStorage.setItem('ce-sound', soundOn ? 'on' : 'off'); paintSound(); if (soundOn) ding(true); };
+$('#notify-btn').onclick = enablePush;
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 function seatOptions(selected) {
   return S.seats.map(s => `<option value="${s.id}" ${s.id===selected?'selected':''}>${esc(s.name)}</option>`).join('');
@@ -136,7 +190,7 @@ function render() {
     v.querySelectorAll('[data-ping]').forEach(b => b.onclick = () => { const t = $('#chat-body'); t.value = b.dataset.ping + t.value; t.focus(); });
     $('#chat-send').onclick = async () => {
       const btn = $('#chat-send'); if (btn.disabled) return; btn.disabled = true;
-      try { await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo }); replyTo = null; await load(); }
+      try { await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo }); ding(false); replyTo = null; await load(); }
       catch(e){ alert(e.message); btn.disabled = false; }
     };
   }
@@ -245,11 +299,15 @@ function render() {
   }
 }
 setInterval(async () => {
-  if (!S || document.hidden) return;
+  if (!S) return;
   const draft = $('#chat-body') ? $('#chat-body').value : null;
   const focused = document.activeElement && document.activeElement.id === 'chat-body';
   try { const fresh = await api('GET', '/api/state');
-    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages)) { S = fresh; render();
+    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages)) {
+      const known = new Set(S.messages.map(m => m.id));
+      const incoming = fresh.messages.filter(m => !known.has(m.id) && m.seat !== S.seat);
+      S = fresh; render();
+      if (incoming.length) ding(true);
       if (draft !== null && $('#chat-body')) { $('#chat-body').value = draft; if (focused) $('#chat-body').focus(); } }
   } catch {}
 }, 5000);

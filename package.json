@@ -1,1 +1,18 @@
-{"dependencies":{"pg":"^8.13.0"},"description":"Celestial Executive — executive-only six-seat board (Render + Neon)","engines":{"node":">=18"},"main":"server.js","name":"celestial-executive-live","private":true,"scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}
+{
+  "dependencies": {
+    "pg": "^8.13.0",
+    "web-push": "^3.6.7"
+  },
+  "description": "Celestial Executive \u2014 executive-only six-seat board (Render + Neon)",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "celestial-executive-live",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "version": "1.0.0"
+}

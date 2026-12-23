@@ -48,7 +48,7 @@ const TOKENS = parseJsonEnv('SEAT_TOKENS_JSON');
 const TOKEN_TO_SEAT = {};
 for (const [seat, tok] of Object.entries(TOKENS)) if (SEAT_IDS.has(seat) && tok) TOKEN_TO_SEAT[tok] = seat;
 
-const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training'];
+const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training', 'push_subs', 'settings'];
 let state = null;
 let pgPool = null;
 
@@ -69,7 +69,7 @@ function seedState() {
       approver: 'all', status: 'approved', created_by: 'nautilus',
       decided_by: 'tim', created_at: now, decided_at: now,
     }],
-    training: [], // {seat, module, done, updated_at}
+    training: [], push_subs: [], settings: [],
   };
 }
 
@@ -185,6 +185,31 @@ function canDecide(decision, seat) {
   return decision.approver === 'all' ? EXEC_IDS.includes(seat) : decision.approver === seat;
 }
 
+
+// ---------- web push (phone notifications when off the app) ----------
+let webpush = null;
+try { webpush = require('web-push'); } catch { console.log('web-push not installed; push disabled'); }
+function vapidKeys() {
+  if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY)
+    return { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY };
+  let row = state.settings.find(x => x.id === 'vapid');
+  if (!row && webpush) { const k = webpush.generateVAPIDKeys(); row = { id: 'vapid', ...k }; state.settings.push(row); persist(); }
+  return row || null;
+}
+async function sendPush(msg) {
+  if (!webpush) return;
+  const keys = vapidKeys(); if (!keys) return;
+  webpush.setVapidDetails('mailto:celestialmarketingsolutions@gmail.com', keys.publicKey, keys.privateKey);
+  const sender = SEATS.find(x => x.id === msg.seat);
+  const payload = JSON.stringify({ title: `Celestial Executive — ${sender ? sender.name : msg.seat}`, body: msg.body.slice(0, 160), url: '/' });
+  const dead = [];
+  await Promise.all(state.push_subs.filter(p => p.seat !== msg.seat).map(async p => {
+    try { await webpush.sendNotification(p.subscription, payload); }
+    catch (e) { if (e.statusCode === 404 || e.statusCode === 410) dead.push(p.id); }
+  }));
+  if (dead.length) { state.push_subs = state.push_subs.filter(p => !dead.includes(p.id)); await persist(); }
+}
+
 // ---------- API ----------
 async function handleApi(req, res, url) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
@@ -218,10 +243,22 @@ async function handleApi(req, res, url) {
 
   if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
   if (resource === 'state' && req.method === 'GET') {
-    return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...state });
+    const { push_subs, settings, ...pub } = state; return send(res, 200, { seat, seats: SEATS, modules: TRAINING_MODULES, ...pub });
   }
 
+  if (resource === 'push' && id === 'key' && req.method === 'GET') {
+    const keys = vapidKeys();
+    return send(res, 200, { publicKey: keys ? keys.publicKey : null });
+  }
   const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
+  if (resource === 'push' && id === 'subscribe' && req.method === 'POST') {
+    const sub = body.subscription;
+    if (!sub || !sub.endpoint) return send(res, 400, { error: 'No subscription.' });
+    state.push_subs = state.push_subs.filter(p => p.subscription.endpoint !== sub.endpoint);
+    state.push_subs.push({ id: crypto.randomUUID(), seat, subscription: sub, created_at: nowIso() });
+    await persist();
+    return send(res, 201, { ok: true });
+  }
 
   // Chat
   if (resource === 'messages') {
@@ -237,7 +274,7 @@ async function handleApi(req, res, url) {
       const aiPing = [...mentions].filter(m => AI_SEATS.includes(m));
       const msg = { id: crypto.randomUUID(), seat, body: text, reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
       if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') orig.ai_status = 'answered'; }
-      state.messages.push(msg); await persist();
+      state.messages.push(msg); await persist(); sendPush(msg).catch(() => {});
       return send(res, 201, msg);
     }
     if (req.method === 'DELETE' && id) {
@@ -398,6 +435,8 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/healthz') return send(res, 200, { ok: true });
+    if (url.pathname === '/sw.js') { res.writeHead(200, { 'Content-Type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(__dirname, 'public', 'sw.js'), 'utf8')); }
+    if (url.pathname === '/manifest.json') { res.writeHead(200, { 'Content-Type': 'application/manifest+json' }); return res.end(fs.readFileSync(path.join(__dirname, 'public', 'manifest.json'), 'utf8')); }
     return send(res, 200, fs.readFileSync(INDEX, 'utf8'));
   } catch (e) {
     console.error(e);
