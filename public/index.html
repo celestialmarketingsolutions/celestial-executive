@@ -77,12 +77,16 @@ function showApp() {
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; showApp(); });
   render();
 }
-$('#login-btn').onclick = async () => {
+async function doLogin() {
+  const btn = $('#login-btn'); if (btn.disabled) return; btn.disabled = true; btn.textContent = 'Signing in…';
   try {
-    await api('POST', '/api/login', { seat: $('#login-seat').value, passcode: $('#login-pass').value });
+    await api('POST', '/api/login', { seat: $('#login-seat').value, passcode: $('#login-pass').value.trim() });
     await load(); showApp();
   } catch (e) { $('#login-err').textContent = e.message; }
-};
+  btn.disabled = false; btn.textContent = 'Sign in';
+}
+$('#login-btn').onclick = doLogin;
+$('#login-pass').addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); });
 $('#logout').onclick = async () => { await api('POST', '/api/logout'); location.reload(); };
 
 function seatOptions(selected) {
@@ -112,18 +116,28 @@ function render() {
         <strong>${esc(seatName(m.seat))}</strong> <span class="muted">${fmt(m.created_at)}</span>
         ${m.reply_to && byId[m.reply_to] ? `<div class="quote">${esc(seatName(byId[m.reply_to].seat))}: ${esc(byId[m.reply_to].body)}</div>` : ''}
         <p>${esc(m.body)}</p>
+        ${m.ai_status === 'waiting' ? `<span class="tag pending">⏳ Waiting on ${(m.ai_ping||[]).map(seatName).join(', ')}</span>` : ''}
+        ${m.ai_status === 'answered' ? `<span class="tag approved">✓ AI answered</span>` : ''}
         <button class="small" data-reply="${m.id}">Reply</button>
         ${m.seat === S.seat ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
       </div>`).join('') +
       `<div class="card">${replyTo ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
-        <textarea id="chat-body" rows="3" placeholder="Message as ${esc(seatName(S.seat))}…"></textarea>
+        <div class="muted" style="margin-bottom:6px">Ping an AI for a reply:</div>
+        <div style="margin-bottom:8px">
+          <button class="small" data-ping="@Celestial ">@Celestial</button>
+          <button class="small" data-ping="@Nautilus ">@Nautilus</button>
+          <button class="small" data-ping="@Ascsyndicate ">@Ascsyndicate Celestial</button>
+        </div>
+        <textarea id="chat-body" rows="3" placeholder="Message as ${esc(seatName(S.seat))}… (tag @Nautilus, @Celestial or @Ascsyndicate to ping an AI)"></textarea>
         <button class="primary" id="chat-send">Post</button></div>`;
     v.querySelectorAll('[data-reply]').forEach(b => b.onclick = () => { replyTo = b.dataset.reply; render(); });
     v.querySelectorAll('[data-delmsg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/messages/' + b.dataset.delmsg); load(); });
     const cancel = $('#cancel-reply'); if (cancel) cancel.onclick = () => { replyTo = null; render(); };
+    v.querySelectorAll('[data-ping]').forEach(b => b.onclick = () => { const t = $('#chat-body'); t.value = b.dataset.ping + t.value; t.focus(); });
     $('#chat-send').onclick = async () => {
-      await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo });
-      replyTo = null; load();
+      const btn = $('#chat-send'); if (btn.disabled) return; btn.disabled = true;
+      try { await api('POST', '/api/messages', { body: $('#chat-body').value, reply_to: replyTo }); replyTo = null; await load(); }
+      catch(e){ alert(e.message); btn.disabled = false; }
     };
   }
 
@@ -230,6 +244,15 @@ function render() {
     });
   }
 }
+setInterval(async () => {
+  if (!S || document.hidden) return;
+  const draft = $('#chat-body') ? $('#chat-body').value : null;
+  const focused = document.activeElement && document.activeElement.id === 'chat-body';
+  try { const fresh = await api('GET', '/api/state');
+    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages)) { S = fresh; render();
+      if (draft !== null && $('#chat-body')) { $('#chat-body').value = draft; if (focused) $('#chat-body').focus(); } }
+  } catch {}
+}, 5000);
 boot();
 </script>
 </body>

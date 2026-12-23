@@ -196,10 +196,11 @@ async function handleApi(req, res, url) {
     if (loginRateLimited(ip)) return send(res, 429, { error: 'Too many attempts. Try again later.' });
     const body = await readBody(req);
     const seat = clean(body.seat, 40);
-    if (!SEAT_IDS.has(seat) || !PASSCODES[seat] || !safeEqual(body.passcode || '', PASSCODES[seat])) {
+    if (!SEAT_IDS.has(seat) || !PASSCODES[seat] || !safeEqual(String(body.passcode || '').trim(), PASSCODES[seat])) {
       loginAttempts.get(ip).push(Date.now());
       return send(res, 403, { error: 'Executive-only. That seat and passcode do not match.' });
     }
+    loginAttempts.delete(ip);
     if (!SESSION_SECRET) return send(res, 500, { error: 'SESSION_SECRET is not configured.' });
     return send(res, 200, { seat }, {
       'Set-Cookie': `ce_session=${encodeURIComponent(signSession(seat))}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`,
@@ -228,7 +229,14 @@ async function handleApi(req, res, url) {
       const text = clean(body.body);
       if (!text) return send(res, 400, { error: 'Message is empty.' });
       const replyTo = body.reply_to && state.messages.some(m => m.id === body.reply_to) ? body.reply_to : null;
-      const msg = { id: crypto.randomUUID(), seat, body: text, reply_to: replyTo, created_at: nowIso() };
+      const AI_SEATS = ['celestial', 'nautilus', 'ascsyndicate'];
+      const mentionNames = { celestial: 'celestial', nautilus: 'nautilus', ascsyndicate: 'ascsyndicate', ascsyndicatecelestial: 'ascsyndicate', jimmy: 'jimmy', tim: 'tim', teddy: 'teddy' };
+      const mentions = new Set(Array.isArray(body.mentions) ? body.mentions.filter(m => SEAT_IDS.has(m)) : []);
+      for (const m of text.matchAll(/@([A-Za-z]+)/g)) { const id2 = mentionNames[m[1].toLowerCase()]; if (id2) mentions.add(id2); }
+      mentions.delete(seat);
+      const aiPing = [...mentions].filter(m => AI_SEATS.includes(m));
+      const msg = { id: crypto.randomUUID(), seat, body: text, reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
+      if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') orig.ai_status = 'answered'; }
       state.messages.push(msg); await persist();
       return send(res, 201, msg);
     }
