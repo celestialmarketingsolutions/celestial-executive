@@ -337,7 +337,7 @@ function render() {
     v.innerHTML = divisions.map(d => `<div class="card"><strong>${d}</strong>` +
       sites.filter(s => s[0] === d).map(s => `<p style="margin:10px 0 2px"><strong>${esc(s[1])}</strong></p><p style="margin:0"><a href="${s[2]}" target="_blank" rel="noopener" style="color:var(--accent)">${s[2].replace('https://','')}</a></p><div class="muted">${esc(s[3])}</div>`).join('') +
       '</div>').join('') +
-      '<div class="card"><strong>🛍️ Physical Products</strong><div class="muted" style="margin-top:6px">No physical products website yet.</div></div><div class="card muted">SafePace No Slip (safepacenoslip.com) is not live yet — it will be added here when it launches.</div>';
+      '<div class="card"><strong>⚔️ Ascsyndicate</strong><div class="muted" style="margin-top:6px">Ascsyndicate website has not been created yet.</div></div><div class="card"><strong>🛍️ Physical Products</strong><div class="muted" style="margin-top:6px">No physical products website yet.</div></div><div class="card muted">SafePace No Slip (safepacenoslip.com) is not live yet — it will be added here when it launches.</div>';
   }
 
   if (tab === 'training') {
