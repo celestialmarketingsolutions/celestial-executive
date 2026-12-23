@@ -121,7 +121,7 @@ async function boot() {
 }
 function showApp() {
   $('#login').classList.add('hidden'); $('#app').classList.remove('hidden');
-  $('#who').textContent = seatName(S.seat);
+  $('#who').textContent = seatName(S.seat) + (S.role==='owner' ? ' 👑 Owner & Manager' : S.role==='admin' ? ' 🛡️ Admin' : '');
   document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; showApp(); });
   render();
 }
@@ -196,7 +196,7 @@ function render() {
         ${m.ai_status === 'answered' ? `<span class="tag approved">✓ AI answered</span>` : ''}
         ${m.seat === S.seat ? `<span class="tag">${(m.read_by||[]).filter(r => r !== S.seat).length ? '✓✓ Read by ' + (m.read_by||[]).filter(r => r !== S.seat).map(seatName).join(', ') : '✓ Delivered'}</span>` : (!(m.read_by||[]).includes(S.seat) ? '<span class="tag pending">● Unread</span>' : '<span class="tag approved">✓✓ Read</span>')}
         <button class="small" data-reply="${m.id}">Reply</button>
-        ${m.seat === S.seat ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
+        ${(m.seat === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
       </div>`).join('') +
       ((S.typing && S.typing.length) ? `<div class="muted" style="margin:4px 2px">✍️ ${S.typing.map(seatName).join(', ')} ${S.typing.length > 1 ? 'are' : 'is'} typing…</div>` : '') +
       `<div class="card">${replyTo ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
@@ -262,7 +262,7 @@ function render() {
         <button class="primary" id="note-add">Save note</button></div>` +
       S.notes.map(n => `<div class="card"><strong>${esc(n.title)}</strong>
         <div class="muted">${esc(seatName(n.created_by))} · ${fmt(n.updated_at)}</div><p>${esc(n.body)}</p>
-        ${n.created_by === S.seat ? `<button class="small" data-delnote="${n.id}">Delete</button>` : ''}</div>`).join('');
+        ${(n.created_by === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delnote="${n.id}">Delete</button>` : ''}</div>`).join('');
     $('#note-add').onclick = async () => { await api('POST', '/api/notes', { title: $('#note-title').value, body: $('#note-body').value }); load(); };
     v.querySelectorAll('[data-delnote]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/notes/' + b.dataset.delnote); load(); });
   }
@@ -278,7 +278,7 @@ function render() {
       sorted.map(m => `<div class="card"><strong>${esc(m.title)}</strong>
         <div class="muted">${fmt(m.starts_at)} · ${m.attendees.map(seatName).join(', ') || 'no attendees listed'} · organized by ${esc(seatName(m.created_by))}</div>
         ${m.detail ? `<p>${esc(m.detail)}</p>` : ''}
-        ${m.created_by === S.seat ? `<button class="small" data-delmtg="${m.id}">Delete</button>` : ''}</div>`).join('');
+        ${(m.created_by === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delmtg="${m.id}">Delete</button>` : ''}</div>`).join('');
     $('#mtg-add').onclick = async () => {
       const att = [...$('#mtg-att').selectedOptions].map(o => o.value);
       await api('POST', '/api/meetings', { title: $('#mtg-title').value, starts_at: new Date($('#mtg-start').value).toISOString(), attendees: att, detail: $('#mtg-detail').value });
@@ -297,7 +297,7 @@ function render() {
       S.clients.map(c => `<div class="card"><strong>${esc(c.name)}</strong>${c.company ? ' — ' + esc(c.company) : ''}
         <span class="tag">${esc(c.status)}</span><span class="tag">owner: ${esc(seatName(c.owner))}</span>
         ${c.contact ? `<div class="muted">${esc(c.contact)}</div>` : ''}${c.detail ? `<p>${esc(c.detail)}</p>` : ''}
-        ${c.created_by === S.seat ? `<button class="small" data-delcl="${c.id}">Delete</button>` : ''}</div>`).join('');
+        ${(c.created_by === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delcl="${c.id}">Delete</button>` : ''}</div>`).join('');
     $('#cl-add').onclick = async () => {
       await api('POST', '/api/clients', { name: $('#cl-name').value, company: $('#cl-company').value, contact: $('#cl-contact').value, status: $('#cl-status').value, owner: $('#cl-owner').value, detail: $('#cl-detail').value });
       load();

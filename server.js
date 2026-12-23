@@ -51,6 +51,8 @@ for (const [seat, tok] of Object.entries(TOKENS)) if (SEAT_IDS.has(seat) && tok)
 const COLLECTIONS = ['messages', 'tasks', 'notes', 'meetings', 'clients', 'decisions', 'training', 'push_subs', 'settings', 'files'];
 let state = null;
 const typingMap = {};
+const ROLES = { tim: 'owner', jimmy: 'admin' }; // Tim owns/manages the whole app; Jimmy is an admin
+const isAdmin = seat => seat === 'tim' || seat === 'jimmy';
 let pgPool = null;
 
 function seedState() {
@@ -306,7 +308,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && id) {
       const m = state.messages.find(x => x.id === id);
       if (!m) return send(res, 404, { error: 'Not found.' });
-      if (m.seat !== seat) return send(res, 403, { error: 'You can only delete your own messages.' });
+      if (m.seat !== seat && !isAdmin(seat)) return send(res, 403, { error: 'You can only delete your own messages.' });
       state.messages = state.messages.filter(x => x.id !== id); await persist();
       return send(res, 200, { ok: true });
     }
@@ -335,7 +337,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && id) {
       const t = state.tasks.find(x => x.id === id);
       if (!t) return send(res, 404, { error: 'Not found.' });
-      if (t.created_by !== seat && t.assignee !== seat) return send(res, 403, { error: 'Only the creator or assignee can delete this task.' });
+      if (t.created_by !== seat && t.assignee !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the creator or assignee can delete this task.' });
       state.tasks = state.tasks.filter(x => x.id !== id); await persist();
       return send(res, 200, { ok: true });
     }
@@ -374,7 +376,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && id) {
       const m = state.meetings.find(x => x.id === id);
       if (!m) return send(res, 404, { error: 'Not found.' });
-      if (m.created_by !== seat) return send(res, 403, { error: 'Only the organizer can delete this meeting.' });
+      if (m.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the organizer can delete this meeting.' });
       state.meetings = state.meetings.filter(x => x.id !== id); await persist();
       return send(res, 200, { ok: true });
     }
@@ -400,7 +402,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && id) {
       const c = state.clients.find(x => x.id === id);
       if (!c) return send(res, 404, { error: 'Not found.' });
-      if (c.created_by !== seat) return send(res, 403, { error: 'Only the seat that added this client can delete it.' });
+      if (c.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the seat that added this client can delete it.' });
       state.clients = state.clients.filter(x => x.id !== id); await persist();
       return send(res, 200, { ok: true });
     }
@@ -433,7 +435,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'DELETE' && id) {
       const d = state.decisions.find(x => x.id === id);
       if (!d) return send(res, 404, { error: 'Not found.' });
-      if (!canDecide(d, seat) && d.created_by !== seat) return send(res, 403, { error: 'Only the approver or creator can delete this decision.' });
+      if (!canDecide(d, seat) && d.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the approver or creator can delete this decision.' });
       state.decisions = state.decisions.filter(x => x.id !== id); await persist();
       return send(res, 200, { ok: true });
     }
