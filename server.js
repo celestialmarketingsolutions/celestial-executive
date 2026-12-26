@@ -12,6 +12,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const PORT = process.env.PORT || 3000;
 const SESSION_SECRET = process.env.SESSION_SECRET || '';
@@ -54,6 +55,8 @@ const typingMap = {};
 const ROLES = { tim: 'owner', jimmy: 'admin' }; // Tim owns/manages the whole app; Jimmy is an admin
 const isAdmin = seat => seat === 'tim' || seat === 'jimmy';
 let pgPool = null;
+let stateVersion = 1; // bumped on every mutation; lets polling clients get a cheap 304
+const bump = () => { stateVersion++; };
 
 function seedState() {
   const now = new Date().toISOString();
@@ -80,14 +83,17 @@ function seedState() {
 async function initStorage() {
   if (DATABASE_URL) {
     const { Pool } = require('pg');
-    pgPool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false } });
+    pgPool = new Pool({ connectionString: DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5, idleTimeoutMillis: 30000 });
     for (const c of COLLECTIONS) {
       await pgPool.query(`CREATE TABLE IF NOT EXISTS ce_${c} (id TEXT PRIMARY KEY, data JSONB NOT NULL, created_at TIMESTAMPTZ DEFAULT now())`);
     }
     state = {};
     let total = 0;
     for (const c of COLLECTIONS) {
-      const r = await pgPool.query(`SELECT data FROM ce_${c} ORDER BY created_at ASC`);
+      // File payloads stay in Postgres; only metadata is held in memory (fetched on download).
+      const r = c === 'files'
+        ? await pgPool.query(`SELECT data - 'data' AS data FROM ce_files ORDER BY created_at ASC`)
+        : await pgPool.query(`SELECT data FROM ce_${c} ORDER BY created_at ASC`);
       state[c] = r.rows.map(row => row.data);
       total += state[c].length;
     }
@@ -106,8 +112,20 @@ async function initStorage() {
 }
 
 let persistChain = Promise.resolve();
+function enqueuePersist(job) {
+  // A failed write must not poison the chain for every later write.
+  persistChain = persistChain.catch(() => {}).then(job);
+  return persistChain;
+}
+function writeLocal() {
+  const tmp = DATA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
+  fs.renameSync(tmp, DATA_FILE);
+}
+// Full rewrite — only for first-time seeding.
 function persist() {
-  persistChain = persistChain.then(async () => {
+  bump();
+  return enqueuePersist(async () => {
     if (pgPool) {
       const client = await pgPool.connect();
       try {
@@ -115,20 +133,35 @@ function persist() {
         for (const c of COLLECTIONS) {
           await client.query(`DELETE FROM ce_${c}`);
           for (const item of state[c]) {
-            await client.query(`INSERT INTO ce_${c} (id, data) VALUES ($1, $2)`,
+            await client.query(`INSERT INTO ce_${c} (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`,
               [item.id || `${item.seat}:${item.module}`, JSON.stringify(item)]);
           }
         }
         await client.query('COMMIT');
       } catch (e) { await client.query('ROLLBACK'); throw e; }
       finally { client.release(); }
-    } else {
-      const tmp = DATA_FILE + '.tmp';
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-      fs.renameSync(tmp, DATA_FILE);
-    }
+    } else writeLocal();
   });
-  return persistChain;
+}
+// Incremental: upsert just the changed rows (a chat post no longer rewrites
+// every table, including multi-MB file payloads, in Neon).
+function persistItems(coll, items) {
+  bump();
+  const rows = (Array.isArray(items) ? items : [items]).map(i => [i.id || `${i.seat}:${i.module}`, JSON.stringify(i)]);
+  return enqueuePersist(async () => {
+    if (pgPool) {
+      for (const [id, data] of rows)
+        await pgPool.query(`INSERT INTO ce_${coll} (id, data) VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data`, [id, data]);
+    } else writeLocal();
+  });
+}
+function persistDelete(coll, ids) {
+  bump();
+  const list = Array.isArray(ids) ? ids : [ids];
+  return enqueuePersist(async () => {
+    if (pgPool) { if (list.length) await pgPool.query(`DELETE FROM ce_${coll} WHERE id = ANY($1)`, [list]); }
+    else writeLocal();
+  });
 }
 
 // ---------- auth ----------
@@ -171,14 +204,18 @@ function loginRateLimited(ip) {
 // ---------- helpers ----------
 function send(res, code, body, headers = {}) {
   const data = typeof body === 'string' ? body : JSON.stringify(body);
-  res.writeHead(code, { 'Content-Type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json', ...headers });
+  res.writeHead(code, { 'Content-Type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', ...headers });
   res.end(data);
 }
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let buf = '';
-    req.on('data', ch => { buf += ch; if (buf.length > 40e6) req.destroy(); });
-    req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}); } catch { reject(new Error('bad json')); } });
+    const chunks = []; let size = 0;
+    req.on('data', ch => {
+      size += ch.length;
+      if (size > 40e6) { const e = new Error('Request too large.'); e.status = 413; reject(e); req.destroy(); return; }
+      chunks.push(ch);
+    });
+    req.on('end', () => { try { const buf = Buffer.concat(chunks).toString('utf8'); resolve(buf ? JSON.parse(buf) : {}); } catch { const e = new Error('Bad JSON.'); e.status = 400; reject(e); } });
     req.on('error', reject);
   });
 }
@@ -196,7 +233,7 @@ function vapidKeys() {
   if (process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY)
     return { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY };
   let row = state.settings.find(x => x.id === 'vapid');
-  if (!row && webpush) { const k = webpush.generateVAPIDKeys(); row = { id: 'vapid', ...k }; state.settings.push(row); persist(); }
+  if (!row && webpush) { const k = webpush.generateVAPIDKeys(); row = { id: 'vapid', ...k }; state.settings.push(row); persistItems('settings', row).catch(() => {}); }
   return row || null;
 }
 async function sendPush(msg) {
@@ -210,7 +247,7 @@ async function sendPush(msg) {
     try { await webpush.sendNotification(p.subscription, payload); }
     catch (e) { if (e.statusCode === 404 || e.statusCode === 410) dead.push(p.id); }
   }));
-  if (dead.length) { state.push_subs = state.push_subs.filter(p => !dead.includes(p.id)); await persist(); }
+  if (dead.length) { state.push_subs = state.push_subs.filter(p => !dead.includes(p.id)); await persistDelete('push_subs', dead); }
 }
 
 // ---------- API ----------
@@ -220,10 +257,10 @@ async function handleApi(req, res, url) {
   const id = parts[2];
 
   if (resource === 'login' && req.method === 'POST') {
-    const ip = req.socket.remoteAddress || 'unknown';
-    if (loginRateLimited(ip)) return send(res, 429, { error: 'Too many attempts. Try again later.' });
     const body = await readBody(req);
     const seat = clean(body.seat, 40);
+    const ip = (req.socket.remoteAddress || 'unknown') + ':' + seat;
+    if (loginRateLimited(ip)) return send(res, 429, { error: 'Too many attempts. Try again later.' });
     if (!SEAT_IDS.has(seat) || !PASSCODES[seat] || !safeEqual(String(body.passcode || '').trim(), PASSCODES[seat])) {
       loginAttempts.get(ip).push(Date.now());
       return send(res, 403, { error: 'Executive-only. That seat and passcode do not match.' });
@@ -231,7 +268,7 @@ async function handleApi(req, res, url) {
     loginAttempts.delete(ip);
     if (!SESSION_SECRET) return send(res, 500, { error: 'SESSION_SECRET is not configured.' });
     return send(res, 200, { seat }, {
-      'Set-Cookie': `ce_session=${encodeURIComponent(signSession(seat))}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`,
+      'Set-Cookie': `ce_session=${encodeURIComponent(signSession(seat))}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}${(process.env.NODE_ENV === 'production' || req.headers['x-forwarded-proto'] === 'https') ? '; Secure' : ''}`,
     });
   }
   if (resource === 'logout' && req.method === 'POST') {
@@ -246,7 +283,14 @@ async function handleApi(req, res, url) {
 
   if (resource === 'me' && req.method === 'GET') return send(res, 200, { seat });
   if (resource === 'state' && req.method === 'GET') {
-    const { push_subs, settings, files, ...pub } = state; const typing = Object.entries(typingMap).filter(([k,t]) => Date.now() - t < 4000 && k !== seat).map(([k]) => k); return send(res, 200, { seat, role: ROLES[seat] || 'member', seats: SEATS, modules: TRAINING_MODULES, typing, ...pub });
+    for (const k of Object.keys(typingMap)) if (Date.now() - typingMap[k] >= 4000) delete typingMap[k];
+    const typing = Object.keys(typingMap).filter(k => k !== seat);
+    const etag = `"v${stateVersion}-${seat}-${typing.join(',')}"`;
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag }); return res.end(); }
+    // clients are deliberately not sent: the Clients tab was removed and the
+    // underlying data stays hidden/restorable server-side only.
+    const { push_subs, settings, files, clients, ...pub } = state;
+    return send(res, 200, { seat, role: ROLES[seat] || 'member', seats: SEATS, modules: TRAINING_MODULES, typing, ...pub }, { ETag: etag, 'Cache-Control': 'private, no-cache' });
   }
 
   if (resource === 'push' && id === 'key' && req.method === 'GET') {
@@ -256,34 +300,46 @@ async function handleApi(req, res, url) {
   const body = ['POST', 'PATCH', 'PUT'].includes(req.method) ? await readBody(req) : {};
   if (resource === 'typing' && req.method === 'POST') { typingMap[seat] = Date.now(); return send(res, 200, { ok: true }); }
   if (resource === 'messages' && id === 'read' && req.method === 'POST') {
-    let changed = false;
-    for (const m of state.messages) { m.read_by = m.read_by || []; if (m.seat !== seat && !m.read_by.includes(seat)) { m.read_by.push(seat); changed = true; } }
-    if (changed) await persist();
+    const changed = [];
+    for (const m of state.messages) { m.read_by = m.read_by || []; if (m.seat !== seat && !m.read_by.includes(seat)) { m.read_by.push(seat); changed.push(m); } }
+    if (changed.length) await persistItems('messages', changed);
     return send(res, 200, { ok: true });
   }
   if (resource === 'files' && req.method === 'POST') {
     const name = clean(body.name, 200) || 'file';
-    const type = clean(body.type, 100) || 'application/octet-stream';
+    const rawType = clean(body.type, 100).toLowerCase();
+    const SAFE_TYPES = /^(image\/(png|jpe?g|gif|webp|bmp)|video\/|audio\/|application\/pdf$|text\/plain$|application\/(msword|vnd\.openxmlformats-officedocument\.|vnd\.ms-|zip$))/;
+    const type = SAFE_TYPES.test(rawType) ? rawType : 'application/octet-stream';
     const data = String(body.data || '');
     if (!data) return send(res, 400, { error: 'No file data.' });
     if (data.length > 35e6) return send(res, 413, { error: 'File too large (25 MB max).' });
     const f = { id: crypto.randomUUID(), name, type, data, size: Math.round(data.length * 3 / 4), uploaded_by: seat, created_at: nowIso() };
-    state.files.push(f); await persist();
+    state.files.push(f); await persistItems('files', f); if (pgPool) delete f.data; // payload lives in Postgres, not RAM
     return send(res, 201, { id: f.id, name: f.name, type: f.type, size: f.size, url: '/api/files/' + f.id });
   }
   if (resource === 'files' && req.method === 'GET' && id) {
     const f = state.files.find(x => x.id === id);
     if (!f) return send(res, 404, { error: 'Not found.' });
-    const buf = Buffer.from(f.data, 'base64');
-    res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': buf.length, 'Content-Disposition': `inline; filename="${f.name.replace(/"/g, '')}"`, 'Cache-Control': 'private, max-age=86400' });
+    let data = f.data;
+    if (!data && pgPool) {
+      const r = await pgPool.query(`SELECT data->>'data' AS data FROM ce_files WHERE id = $1`, [id]);
+      data = r.rows[0] && r.rows[0].data;
+    }
+    if (!data) return send(res, 404, { error: 'File data not found.' });
+    const buf = Buffer.from(data, 'base64');
+    const inline = /^(image\/|video\/|audio\/|application\/pdf$)/.test(f.type);
+    res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': buf.length, 'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${f.name.replace(/["\r\n]/g, '')}"`, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" });
     return res.end(buf);
   }
   if (resource === 'push' && id === 'subscribe' && req.method === 'POST') {
     const sub = body.subscription;
     if (!sub || !sub.endpoint) return send(res, 400, { error: 'No subscription.' });
+    const replaced = state.push_subs.filter(p => p.subscription.endpoint === sub.endpoint).map(p => p.id);
     state.push_subs = state.push_subs.filter(p => p.subscription.endpoint !== sub.endpoint);
-    state.push_subs.push({ id: crypto.randomUUID(), seat, subscription: sub, created_at: nowIso() });
-    await persist();
+    const row = { id: crypto.randomUUID(), seat, subscription: sub, created_at: nowIso() };
+    state.push_subs.push(row);
+    if (replaced.length) await persistDelete('push_subs', replaced);
+    await persistItems('push_subs', row);
     return send(res, 201, { ok: true });
   }
 
@@ -301,15 +357,20 @@ async function handleApi(req, res, url) {
       const aiPing = [...mentions].filter(m => AI_SEATS.includes(m));
       const att = body.attachment && state.files.some(f => f.id === body.attachment.id) ? { id: body.attachment.id, name: clean(body.attachment.name, 200), type: clean(body.attachment.type, 100) } : null;
       const msg = { id: crypto.randomUUID(), seat, body: text, attachment: att, read_by: [seat], reply_to: replyTo, mentions: [...mentions], ai_ping: aiPing, ai_status: aiPing.length ? 'waiting' : null, created_at: nowIso() };
-      if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') orig.ai_status = 'answered'; }
-      state.messages.push(msg); await persist(); sendPush(msg).catch(() => {});
+      const touched = [msg];
+      if (AI_SEATS.includes(seat) && replyTo) { const orig = state.messages.find(m => m.id === replyTo); if (orig && orig.ai_status === 'waiting') { orig.ai_status = 'answered'; touched.push(orig); } }
+      state.messages.push(msg); await persistItems('messages', touched); sendPush(msg).catch(() => {});
       return send(res, 201, msg);
     }
     if (req.method === 'DELETE' && id) {
       const m = state.messages.find(x => x.id === id);
       if (!m) return send(res, 404, { error: 'Not found.' });
       if (m.seat !== seat && !isAdmin(seat)) return send(res, 403, { error: 'You can only delete your own messages.' });
-      state.messages = state.messages.filter(x => x.id !== id); await persist();
+      state.messages = state.messages.filter(x => x.id !== id); await persistDelete('messages', id);
+      if (m.attachment && !state.messages.some(x => x.attachment && x.attachment.id === m.attachment.id)) {
+        state.files = state.files.filter(x => x.id !== m.attachment.id);
+        await persistDelete('files', m.attachment.id);
+      }
       return send(res, 200, { ok: true });
     }
   }
@@ -321,7 +382,7 @@ async function handleApi(req, res, url) {
       if (!title) return send(res, 400, { error: 'Title is required.' });
       const assignee = SEAT_IDS.has(body.assignee) ? body.assignee : seat;
       const task = { id: crypto.randomUUID(), title, detail: clean(body.detail), assignee, status: 'open', created_by: seat, created_at: nowIso() };
-      state.tasks.push(task); await persist();
+      state.tasks.push(task); await persistItems('tasks', task);
       return send(res, 201, task);
     }
     if (req.method === 'PATCH' && id) {
@@ -331,14 +392,14 @@ async function handleApi(req, res, url) {
       if (body.assignee && SEAT_IDS.has(body.assignee)) t.assignee = body.assignee;
       if (body.title) t.title = clean(body.title, 300);
       if (body.detail !== undefined) t.detail = clean(body.detail);
-      await persist();
+      await persistItems('tasks', t);
       return send(res, 200, t);
     }
     if (req.method === 'DELETE' && id) {
       const t = state.tasks.find(x => x.id === id);
       if (!t) return send(res, 404, { error: 'Not found.' });
       if (t.created_by !== seat && t.assignee !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the creator or assignee can delete this task.' });
-      state.tasks = state.tasks.filter(x => x.id !== id); await persist();
+      state.tasks = state.tasks.filter(x => x.id !== id); await persistDelete('tasks', id);
       return send(res, 200, { ok: true });
     }
   }
@@ -349,16 +410,15 @@ async function handleApi(req, res, url) {
       const title = clean(body.title, 300), text = clean(body.body, 20000);
       if (!title && !text) return send(res, 400, { error: 'Note is empty.' });
       const note = { id: crypto.randomUUID(), title, body: text, created_by: seat, created_at: nowIso(), updated_at: nowIso() };
-      state.notes.push(note); await persist();
+      state.notes.push(note); await persistItems('notes', note);
       return send(res, 201, note);
     }
     if ((req.method === 'PATCH' || req.method === 'DELETE') && id) {
       const n = state.notes.find(x => x.id === id);
       if (!n) return send(res, 404, { error: 'Not found.' });
-      if (n.created_by !== seat) return send(res, 403, { error: 'Only the author can change this note.' });
-      if (req.method === 'DELETE') state.notes = state.notes.filter(x => x.id !== id);
-      else { if (body.title !== undefined) n.title = clean(body.title, 300); if (body.body !== undefined) n.body = clean(body.body, 20000); n.updated_at = nowIso(); }
-      await persist();
+      if (n.created_by !== seat && !(req.method === 'DELETE' && isAdmin(seat))) return send(res, 403, { error: 'Only the author can change this note.' });
+      if (req.method === 'DELETE') { state.notes = state.notes.filter(x => x.id !== id); await persistDelete('notes', id); }
+      else { if (body.title !== undefined) n.title = clean(body.title, 300); if (body.body !== undefined) n.body = clean(body.body, 20000); n.updated_at = nowIso(); await persistItems('notes', n); }
       return send(res, 200, req.method === 'DELETE' ? { ok: true } : n);
     }
   }
@@ -367,17 +427,18 @@ async function handleApi(req, res, url) {
   if (resource === 'meetings') {
     if (req.method === 'POST') {
       const title = clean(body.title, 300);
-      if (!title || !body.starts_at) return send(res, 400, { error: 'Title and start time are required.' });
+      const startsAt = body.starts_at ? new Date(body.starts_at) : null;
+      if (!title || !startsAt || isNaN(startsAt)) return send(res, 400, { error: 'Title and a valid start time are required.' });
       const attendees = Array.isArray(body.attendees) ? body.attendees.filter(a => SEAT_IDS.has(a)) : [];
-      const mtg = { id: crypto.randomUUID(), title, starts_at: clean(body.starts_at, 60), attendees, detail: clean(body.detail), created_by: seat, created_at: nowIso() };
-      state.meetings.push(mtg); await persist();
+      const mtg = { id: crypto.randomUUID(), title, starts_at: startsAt.toISOString(), attendees, detail: clean(body.detail), created_by: seat, created_at: nowIso() };
+      state.meetings.push(mtg); await persistItems('meetings', mtg);
       return send(res, 201, mtg);
     }
     if (req.method === 'DELETE' && id) {
       const m = state.meetings.find(x => x.id === id);
       if (!m) return send(res, 404, { error: 'Not found.' });
       if (m.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the organizer can delete this meeting.' });
-      state.meetings = state.meetings.filter(x => x.id !== id); await persist();
+      state.meetings = state.meetings.filter(x => x.id !== id); await persistDelete('meetings', id);
       return send(res, 200, { ok: true });
     }
   }
@@ -388,7 +449,7 @@ async function handleApi(req, res, url) {
       const name = clean(body.name, 300);
       if (!name) return send(res, 400, { error: 'Client name is required.' });
       const client = { id: crypto.randomUUID(), name, company: clean(body.company, 300), contact: clean(body.contact, 300), status: clean(body.status, 60) || 'active', detail: clean(body.detail), owner: SEAT_IDS.has(body.owner) ? body.owner : seat, created_by: seat, created_at: nowIso() };
-      state.clients.push(client); await persist();
+      state.clients.push(client); await persistItems('clients', client);
       return send(res, 201, client);
     }
     if (req.method === 'PATCH' && id) {
@@ -396,14 +457,14 @@ async function handleApi(req, res, url) {
       if (!c) return send(res, 404, { error: 'Not found.' });
       for (const f of ['name', 'company', 'contact', 'status', 'detail']) if (body[f] !== undefined) c[f] = clean(body[f], f === 'detail' ? 4000 : 300);
       if (body.owner && SEAT_IDS.has(body.owner)) c.owner = body.owner;
-      await persist();
+      await persistItems('clients', c);
       return send(res, 200, c);
     }
     if (req.method === 'DELETE' && id) {
       const c = state.clients.find(x => x.id === id);
       if (!c) return send(res, 404, { error: 'Not found.' });
       if (c.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the seat that added this client can delete it.' });
-      state.clients = state.clients.filter(x => x.id !== id); await persist();
+      state.clients = state.clients.filter(x => x.id !== id); await persistDelete('clients', id);
       return send(res, 200, { ok: true });
     }
   }
@@ -415,7 +476,7 @@ async function handleApi(req, res, url) {
       if (!title) return send(res, 400, { error: 'Title is required.' });
       const approver = body.approver === 'all' || SEAT_IDS.has(body.approver) ? body.approver : 'all';
       const d = { id: crypto.randomUUID(), title, detail: clean(body.detail), approver, status: 'pending', created_by: seat, decided_by: null, created_at: nowIso(), decided_at: null };
-      state.decisions.push(d); await persist();
+      state.decisions.push(d); await persistItems('decisions', d);
       return send(res, 201, d);
     }
     if (id && parts[3] && req.method === 'POST') {
@@ -429,14 +490,14 @@ async function handleApi(req, res, url) {
       else return send(res, 400, { error: 'Unknown action.' });
       d.decided_by = action === 'reopen' ? null : seat;
       d.decided_at = action === 'reopen' ? null : nowIso();
-      await persist();
+      await persistItems('decisions', d);
       return send(res, 200, d);
     }
     if (req.method === 'DELETE' && id) {
       const d = state.decisions.find(x => x.id === id);
       if (!d) return send(res, 404, { error: 'Not found.' });
       if (!canDecide(d, seat) && d.created_by !== seat && !isAdmin(seat)) return send(res, 403, { error: 'Only the approver or creator can delete this decision.' });
-      state.decisions = state.decisions.filter(x => x.id !== id); await persist();
+      state.decisions = state.decisions.filter(x => x.id !== id); await persistDelete('decisions', id);
       return send(res, 200, { ok: true });
     }
   }
@@ -450,7 +511,7 @@ async function handleApi(req, res, url) {
     if (!row) { row = { id: `${seat}:${mod.id}`, seat, module: mod.id, done: false, updated_at: nowIso() }; state.training.push(row); }
     row.done = !!body.done;
     row.updated_at = nowIso();
-    await persist();
+    await persistItems('training', row);
     return send(res, 200, row);
   }
 
@@ -458,15 +519,35 @@ async function handleApi(req, res, url) {
 }
 
 const INDEX = path.join(__dirname, 'public', 'index.html');
+const staticCache = {};
+function staticFile(file, type) {
+  if (!staticCache[file]) {
+    const raw = fs.readFileSync(file);
+    staticCache[file] = { raw, gz: zlib.gzipSync(raw), type, etag: '"' + crypto.createHash('sha1').update(raw).digest('hex') + '"' };
+  }
+  return staticCache[file];
+}
+function serveStatic(req, res, file, type) {
+  const f = staticFile(file, type);
+  if (req.headers['if-none-match'] === f.etag) { res.writeHead(304, { ETag: f.etag }); return res.end(); }
+  const gz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  res.writeHead(200, {
+    'Content-Type': type, 'ETag': f.etag, 'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
+    ...(gz ? { 'Content-Encoding': 'gzip', 'Content-Length': f.gz.length } : { 'Content-Length': f.raw.length }),
+  });
+  return res.end(gz ? f.gz : f.raw);
+}
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
     if (url.pathname === '/healthz') return send(res, 200, { ok: true });
-    if (url.pathname === '/sw.js') { res.writeHead(200, { 'Content-Type': 'application/javascript' }); return res.end(fs.readFileSync(path.join(__dirname, 'public', 'sw.js'), 'utf8')); }
-    if (url.pathname === '/manifest.json') { res.writeHead(200, { 'Content-Type': 'application/manifest+json' }); return res.end(fs.readFileSync(path.join(__dirname, 'public', 'manifest.json'), 'utf8')); }
-    return send(res, 200, fs.readFileSync(INDEX, 'utf8'));
+    if (url.pathname === '/sw.js') return serveStatic(req, res, path.join(__dirname, 'public', 'sw.js'), 'application/javascript');
+    if (url.pathname === '/manifest.json') return serveStatic(req, res, path.join(__dirname, 'public', 'manifest.json'), 'application/manifest+json');
+    return serveStatic(req, res, INDEX, 'text/html; charset=utf-8');
   } catch (e) {
+    if (e.status) return send(res, e.status, { error: e.message });
     console.error(e);
     return send(res, 500, { error: 'Server error.' });
   }

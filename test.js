@@ -101,6 +101,37 @@ async function req(method, p, { body, cookie, token } = {}) {
     r = await req('POST', '/api/training', { cookie: timCookie, body: { module: 'm2', done: true, seat: 'jimmy' } });
     check('training cannot mark another seat', r.status === 403);
 
+    // Clients stay hidden from /api/state (tab removed; data server-side only)
+    r = await req('GET', '/api/state', { cookie: timCookie });
+    check('clients hidden from state payload', r.data.clients === undefined);
+
+    // ETag polling: unchanged state returns 304
+    const st1 = await fetch(BASE + '/api/state', { headers: { Cookie: timCookie } });
+    const etag = st1.headers.get('etag'); await st1.text();
+    const st2 = await fetch(BASE + '/api/state', { headers: { Cookie: timCookie, 'If-None-Match': etag } });
+    check('unchanged state poll returns 304', !!etag && st2.status === 304);
+
+    // Invalid meeting date rejected, not stored
+    r = await req('POST', '/api/meetings', { cookie: timCookie, body: { title: 'Bad date', starts_at: 'not-a-date' } });
+    check('invalid meeting date rejected (400)', r.status === 400);
+
+    // Admin (Jimmy) can delete another seat's note; UI already offered it
+    r = await req('POST', '/api/notes', { cookie: timCookie, body: { title: 'Admin delete me', body: 'x' } });
+    const noteId = r.data.id;
+    r = await req('DELETE', '/api/notes/' + noteId, { cookie: jimmyCookie });
+    check('admin can delete another seat note', r.status === 200);
+
+    // Uploaded HTML/SVG is neutralized to octet-stream (no stored XSS inline)
+    r = await req('POST', '/api/files', { cookie: timCookie, body: { name: 'evil.html', type: 'text/html', data: Buffer.from('<script>alert(1)</script>').toString('base64') } });
+    check('html upload type neutralized', r.status === 201 && r.data.type === 'application/octet-stream');
+    const dl = await fetch(BASE + '/api/files/' + r.data.id, { headers: { Cookie: timCookie } });
+    check('file download has nosniff + sandbox CSP', dl.headers.get('x-content-type-options') === 'nosniff' && /sandbox/.test(dl.headers.get('content-security-policy') || ''));
+    await dl.text();
+
+    // Index served gzipped with ETag
+    const ix = await fetch(BASE + '/', { headers: { 'Accept-Encoding': 'gzip' } });
+    check('index has ETag', !!ix.headers.get('etag')); await ix.text();
+
     // Persistence: data file written
     check('JSON storage persisted', fs.existsSync(dataFile) && JSON.parse(fs.readFileSync(dataFile, 'utf8')).messages.length === 2);
   } finally {

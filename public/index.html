@@ -47,7 +47,7 @@
     <h1>Celestial <span>Executive</span></h1>
     <div><span class="muted" id="who"></span> <button class="small" id="sound-btn">🔔 Sound on</button> <button class="small" id="notify-btn">📱 Phone notifications</button> <button class="small" id="logout">Sign out</button></div>
   </header>
-  <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><input id="global-search" placeholder="🔎 Search everything — messages, tasks, notes, clients, decisions…" style="margin:0"></div>
+  <div style="padding:10px 14px;border-bottom:1px solid var(--line)"><input id="global-search" placeholder="🔎 Search everything — messages, tasks, notes, decisions…" style="margin:0"></div>
   <nav id="tabs"></nav>
   <main id="view"></main>
 </div>
@@ -112,7 +112,16 @@ async function api(method, path, body) {
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 }
-async function load() { S = await api('GET', '/api/state'); render(); }
+let stateEtag = null;
+async function fetchState() {
+  const r = await fetch('/api/state', { headers: stateEtag ? { 'If-None-Match': stateEtag } : {} });
+  if (r.status === 304) return null;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  stateEtag = r.headers.get('etag');
+  return data;
+}
+async function load() { const fresh = await fetchState(); if (fresh) S = fresh; render(); }
 
 async function boot() {
   const { seats } = await api('GET', '/api/seats');
@@ -149,11 +158,10 @@ $('#global-search').oninput = e => {
     ...S.messages.map(m => hit('Message', m.body, seatName(m.seat) + ' · ' + fmt(m.created_at))),
     ...S.tasks.map(t => hit('Task', t.title + (t.detail ? ' — ' + t.detail : ''), 'Assigned to ' + seatName(t.assignee) + ' · ' + t.status)),
     ...S.notes.map(n => hit('Note', n.title + (n.body ? ' — ' + n.body : ''), seatName(n.created_by))),
-    ...S.clients.map(c => hit('Client', c.name + (c.company ? ' — ' + c.company : '') + (c.detail ? ' · ' + c.detail : ''), c.status)),
     ...S.decisions.map(d => hit('Decision', d.title + (d.detail ? ' — ' + d.detail : ''), d.status)),
     ...S.meetings.map(m => hit('Meeting', m.title + (m.detail ? ' — ' + m.detail : ''), fmt(m.starts_at))),
   ].filter(Boolean);
-  $('#view').innerHTML = `<div class="card"><strong>Search results for “${esc(e.target.value.trim())}”</strong><div class="muted">${results.length} result(s) across messages, tasks, notes, clients, decisions and meetings. Clear the search to go back.</div></div>` + (results.join('') || '<div class="card">No matches.</div>');
+  $('#view').innerHTML = `<div class="card"><strong>Search results for “${esc(e.target.value.trim())}”</strong><div class="muted">${results.length} result(s) across messages, tasks, notes, decisions and meetings. Clear the search to go back.</div></div>` + (results.join('') || '<div class="card">No matches.</div>');
 };
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
@@ -186,8 +194,8 @@ function render() {
   if (tab === 'chat') {
     const byId = Object.fromEntries(S.messages.map(m => [m.id, m]));
     const cq = (window._chatQ || '').toLowerCase();
-    const shownMsgs = cq ? S.messages.filter(m => m.body.toLowerCase().includes(cq) || seatName(m.seat).toLowerCase().includes(cq) || (m.attachment && m.attachment.name.toLowerCase().includes(cq))) : S.messages;
-    v.innerHTML = `<div class="card"><input id="chat-search" placeholder="🔎 Search messages…" value="${esc(window._chatQ || '')}" style="margin:0">${cq ? `<div class="muted" style="margin-top:6px">${shownMsgs.length} message(s) match “${esc(window._chatQ)}”</div>` : ''}</div>` + shownMsgs.map(m => `<div class="card">
+    const shownMsgs = cq ? S.messages.filter(m => m.body.toLowerCase().includes(cq) || seatName(m.seat).toLowerCase().includes(cq) || (m.attachment && m.attachment.name.toLowerCase().includes(cq))) : S.messages.slice(-300);
+    v.innerHTML = `${!cq && S.messages.length > 300 ? `<div class="card muted">Showing the latest 300 of ${S.messages.length} messages — use search above to find older ones.</div>` : ''}<div class="card"><input id="chat-search" placeholder="🔎 Search messages…" value="${esc(window._chatQ || '')}" style="margin:0">${cq ? `<div class="muted" style="margin-top:6px">${shownMsgs.length} message(s) match “${esc(window._chatQ)}”</div>` : ''}</div>` + shownMsgs.map(m => `<div class="card">
         <strong>${esc(seatName(m.seat))}</strong> <span class="muted">${fmt(m.created_at)}</span>
         ${m.reply_to && byId[m.reply_to] ? `<div class="quote">${esc(seatName(byId[m.reply_to].seat))}: ${esc(byId[m.reply_to].body)}</div>` : ''}
         <p>${esc(m.body)}</p>
@@ -198,8 +206,8 @@ function render() {
         <button class="small" data-reply="${m.id}">Reply</button>
         ${(m.seat === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delmsg="${m.id}">Delete</button>` : ''}
       </div>`).join('') +
-      ((S.typing && S.typing.length) ? `<div class="muted" style="margin:4px 2px">✍️ ${S.typing.map(seatName).join(', ')} ${S.typing.length > 1 ? 'are' : 'is'} typing…</div>` : '') +
-      `<div class="card">${replyTo ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
+      `<div class="muted" id="typing-line" style="margin:4px 2px;min-height:18px">${(S.typing && S.typing.length) ? `✍️ ${S.typing.map(seatName).join(', ')} ${S.typing.length > 1 ? 'are' : 'is'} typing…` : ''}</div>` +
+      `<div class="card">${replyTo && byId[replyTo] ? `<div class="quote">Replying to ${esc(seatName(byId[replyTo].seat))}: ${esc(byId[replyTo].body)} <button class="small" id="cancel-reply">Cancel</button></div>` : ''}
         <div class="muted" style="margin-bottom:6px">Ping an AI for a reply:</div>
         <div style="margin-bottom:8px">
           <button class="small" data-ping="@Celestial ">@Celestial</button>
@@ -248,7 +256,7 @@ function render() {
         <div class="muted">Created by ${esc(seatName(t.created_by))} · ${fmt(t.created_at)}</div>
         <button class="small" data-toggle="${t.id}">${t.status==='done'?'Reopen':'Mark done'}</button>
         <button class="small" data-deltask="${t.id}">Delete</button></div>`).join('');
-    $('#task-add').onclick = async () => { await api('POST', '/api/tasks', { title: $('#task-title').value, detail: $('#task-detail').value, assignee: $('#task-assignee').value }); load(); };
+    $('#task-add').onclick = async () => { try { await api('POST', '/api/tasks', { title: $('#task-title').value, detail: $('#task-detail').value, assignee: $('#task-assignee').value }); load(); } catch(e){ alert(e.message); } };
     v.querySelectorAll('[data-toggle]').forEach(b => b.onclick = async () => {
       const t = S.tasks.find(x => x.id === b.dataset.toggle);
       await api('PATCH', '/api/tasks/' + t.id, { status: t.status === 'done' ? 'open' : 'done' }); load();
@@ -263,7 +271,7 @@ function render() {
       S.notes.map(n => `<div class="card"><strong>${esc(n.title)}</strong>
         <div class="muted">${esc(seatName(n.created_by))} · ${fmt(n.updated_at)}</div><p>${esc(n.body)}</p>
         ${(n.created_by === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delnote="${n.id}">Delete</button>` : ''}</div>`).join('');
-    $('#note-add').onclick = async () => { await api('POST', '/api/notes', { title: $('#note-title').value, body: $('#note-body').value }); load(); };
+    $('#note-add').onclick = async () => { try { await api('POST', '/api/notes', { title: $('#note-title').value, body: $('#note-body').value }); load(); } catch(e){ alert(e.message); } };
     v.querySelectorAll('[data-delnote]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/notes/' + b.dataset.delnote); load(); });
   }
 
@@ -280,9 +288,11 @@ function render() {
         ${m.detail ? `<p>${esc(m.detail)}</p>` : ''}
         ${(m.created_by === S.seat || S.role==='owner' || S.role==='admin') ? `<button class="small" data-delmtg="${m.id}">Delete</button>` : ''}</div>`).join('');
     $('#mtg-add').onclick = async () => {
+      const start = $('#mtg-start').value ? new Date($('#mtg-start').value) : null;
+      if (!$('#mtg-title').value.trim() || !start || isNaN(start)) { alert('Give the meeting a title and a start date/time.'); return; }
       const att = [...$('#mtg-att').selectedOptions].map(o => o.value);
-      await api('POST', '/api/meetings', { title: $('#mtg-title').value, starts_at: new Date($('#mtg-start').value).toISOString(), attendees: att, detail: $('#mtg-detail').value });
-      load();
+      try { await api('POST', '/api/meetings', { title: $('#mtg-title').value, starts_at: start.toISOString(), attendees: att, detail: $('#mtg-detail').value }); load(); }
+      catch(e){ alert(e.message); }
     };
     v.querySelectorAll('[data-delmtg]').forEach(b => b.onclick = async () => { await api('DELETE', '/api/meetings/' + b.dataset.delmtg); load(); });
   }
@@ -318,7 +328,7 @@ function render() {
         ${d.detail ? `<p>${esc(d.detail)}</p>` : ''}
         ${canDecide(d) ? `<button class="small" data-dec="approve:${d.id}">Approve</button><button class="small" data-dec="reject:${d.id}">Reject</button><button class="small" data-dec="reopen:${d.id}">Reopen</button>` : '<span class="muted">Only the named approver can decide this.</span>'}
         </div>`).join('');
-    $('#dec-add').onclick = async () => { await api('POST', '/api/decisions', { title: $('#dec-title').value, detail: $('#dec-detail').value, approver: $('#dec-approver').value }); load(); };
+    $('#dec-add').onclick = async () => { try { await api('POST', '/api/decisions', { title: $('#dec-title').value, detail: $('#dec-detail').value, approver: $('#dec-approver').value }); load(); } catch(e){ alert(e.message); } };
     v.querySelectorAll('[data-dec]').forEach(b => b.onclick = async () => {
       const [action, id] = b.dataset.dec.split(':');
       try { await api('POST', `/api/decisions/${id}/${action}`, {}); load(); } catch(e){ alert(e.message); }
@@ -354,19 +364,56 @@ function render() {
     });
   }
 }
-setInterval(async () => {
-  if (!S) return;
-  const draft = $('#chat-body') ? $('#chat-body').value : null;
-  const focused = document.activeElement && document.activeElement.id === 'chat-body';
-  try { const fresh = await api('GET', '/api/state');
-    if (JSON.stringify(fresh.messages) !== JSON.stringify(S.messages) || JSON.stringify(fresh.typing) !== JSON.stringify(S.typing)) {
-      const known = new Set(S.messages.map(m => m.id));
-      const incoming = fresh.messages.filter(m => !known.has(m.id) && m.seat !== S.seat);
-      S = fresh; render();
-      if (incoming.length) ding(true);
-      if (draft !== null && $('#chat-body')) { $('#chat-body').value = draft; if (focused) $('#chat-body').focus(); } }
+function snapshotForm() {
+  const vals = {};
+  document.querySelectorAll('#view input[id], #view textarea[id], #view select[id]').forEach(el => {
+    if (el.type !== 'file') vals[el.id] = el.value;
+  });
+  const ae = document.activeElement;
+  return { vals, focusId: ae && ae.id ? ae.id : null,
+           sel: ae && typeof ae.selectionStart === 'number' ? ae.selectionStart : null };
+}
+function restoreForm(snap) {
+  for (const [id, val] of Object.entries(snap.vals)) {
+    const el = document.getElementById(id);
+    if (el && el.value !== val) el.value = val;
+  }
+  if (snap.focusId) {
+    const el = document.getElementById(snap.focusId);
+    if (el) { el.focus(); if (snap.sel !== null && el.setSelectionRange) try { el.setSelectionRange(snap.sel, snap.sel); } catch {} }
+  }
+}
+async function poll() {
+  if (!S || document.hidden) return;
+  try {
+    const fresh = await fetchState();
+    if (!fresh) return; // 304: nothing changed
+    const known = new Set(S.messages.map(m => m.id));
+    const incoming = fresh.messages.filter(m => !known.has(m.id) && m.seat !== S.seat);
+    const typingOnly = JSON.stringify({ ...fresh, typing: [] }) === JSON.stringify({ ...S, typing: [] });
+    S = fresh;
+    if (incoming.length) ding(true);
+    if (typingOnly) {
+      const tl = $('#typing-line');
+      if (tl) tl.textContent = (S.typing && S.typing.length) ? `✍️ ${S.typing.map(seatName).join(', ')} ${S.typing.length > 1 ? 'are' : 'is'} typing…` : '';
+      return;
+    }
+    const filePicked = $('#chat-file') && $('#chat-file').files && $('#chat-file').files.length;
+    const searching = $('#global-search') && $('#global-search').value.trim();
+    if (filePicked || searching) {
+      // A re-render would wipe the picked file or the search results; update
+      // the unread badge/title only and render on a later poll.
+      const unread = S.messages.filter(m => m.seat !== S.seat && !(m.read_by || []).includes(S.seat)).length;
+      document.title = unread ? `(${unread}) Celestial Executive` : 'Celestial Executive';
+      return;
+    }
+    const snap = snapshotForm();
+    render();
+    restoreForm(snap);
   } catch {}
-}, 2000);
+}
+setInterval(poll, 2000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 boot();
 </script>
 </body>
